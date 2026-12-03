@@ -232,7 +232,10 @@ def estimate_quadrf_inband_snr(gops: np.ndarray) -> float:
     """Estimate effective SNR from the three repeated pilots on occupied bins."""
     repeated = gops[:, :3 * QUADRF_NSYM].reshape(len(gops), 3, QUADRF_NSYM)
     occupied = np.fft.fft(repeated[:, :, QUADRF_NCP:], axis=-1)[:, :, QUADRF_ACTIVE_BINS]
-    coherent_power = float(np.mean((occupied[:, :-1].conj() * occupied[:, 1:]).real))
+    # Independent oscillators can rotate the common phase between pilots
+    # even after the carrier is acquired. Average over occupied bins before
+    # taking the magnitude so that rotation does not erase signal power.
+    coherent_power = float(np.abs(np.mean(occupied[:, :-1].conj() * occupied[:, 1:], axis=-1)).mean())
     residual_power = float(np.mean(np.abs(occupied) ** 2)) - coherent_power
     return float(10.0 * np.log10(max(coherent_power, 1e-12) / max(residual_power, 1e-12)))
 

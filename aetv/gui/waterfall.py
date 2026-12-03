@@ -71,7 +71,7 @@ def spectrum_dbfs(samples: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return dbfs.astype(np.float32), amplitudes.astype(np.float32)
 
 
-def automatic_levels(values: np.ndarray) -> tuple[float, float]:
+def automatic_levels(values: np.ndarray, minimum_range: float = MIN_DISPLAY_RANGE_DB) -> tuple[float, float]:
     """Choose a robust noise floor and highlight level for a spectrum row."""
     finite = np.asarray(values, dtype=np.float32)
     finite = finite[np.isfinite(finite)]
@@ -79,8 +79,8 @@ def automatic_levels(values: np.ndarray) -> tuple[float, float]:
         return -100.0, -60.0
     floor = float(np.percentile(finite, 35.0))
     highlight = float(np.percentile(finite, 99.5))
-    floor = float(np.clip(floor, MIN_DBFS, MAX_DBFS - MIN_DISPLAY_RANGE_DB))
-    ceiling = float(np.clip(max(highlight, floor + MIN_DISPLAY_RANGE_DB), floor + MIN_DISPLAY_RANGE_DB, MAX_DBFS))
+    floor = float(np.clip(floor, MIN_DBFS, MAX_DBFS - minimum_range))
+    ceiling = float(np.clip(highlight, floor + minimum_range, MAX_DBFS))
     return floor, ceiling
 
 
@@ -167,16 +167,22 @@ class Waterfall(QWidget):
             self.update()
             return
         rf = hasattr(ring, "frequency_hz")
+        wide_rf = rf and ring.display_span_hz > 96_000
         nfft = 32768 if rf else 1024
         samples = ring.tail(nfft)
         if samples.size < 32:
             self.update()
             return
         if rf:
-            window = np.hanning(len(samples))
-            amplitudes = np.abs(np.fft.fftshift(np.fft.fft(samples * window))) / window.sum()
-            mag = 20 * np.log10(np.maximum(amplitudes, 1e-12))
-            freqs = np.fft.fftshift(np.fft.fftfreq(len(samples), 1 / ring.fs)) + ring.lo_hz - ring.frequency_hz
+            # Average short spectra for Q250. Its OFDM band may rise only a
+            # few dB above the noise beside much stronger narrow tuner spurs.
+            length = min(4096, len(samples)) if wide_rf else len(samples)
+            frames = samples[-(len(samples) // length) * length:].reshape(-1, length)
+            window = np.hanning(length)
+            spectra = np.fft.fft(frames * window) / window.sum()
+            power = np.fft.fftshift(np.mean(abs(spectra)**2, axis=0))
+            mag = 10 * np.log10(np.maximum(power, 1e-24))
+            freqs = np.fft.fftshift(np.fft.fftfreq(length, 1 / ring.fs)) + ring.lo_hz - ring.frequency_hz
             span_hz = ring.display_span_hz
             selected = abs(freqs) <= span_hz / 2
             mag, freqs = mag[selected], freqs[selected]
@@ -193,8 +199,9 @@ class Waterfall(QWidget):
         # Scale from the useful modem passband. The robust percentiles keep
         # Flex AGC noise dark while allowing carriers to reach the highlights.
         in_band = mag[(freqs >= low) & (freqs <= high)]
-        wide_rf = rf and span_hz > 96_000
-        target_floor, target_ceiling = automatic_levels(usable if wide_rf or not in_band.size else in_band)
+        minimum_range = 15.0 if wide_rf else MIN_DISPLAY_RANGE_DB
+        target_floor, target_ceiling = automatic_levels(usable if wide_rf or not in_band.size else in_band,
+                                                         minimum_range)
         if self._display_floor is None or self._display_ceiling is None:
             self._display_floor, self._display_ceiling = target_floor, target_ceiling
         else:
@@ -203,7 +210,7 @@ class Waterfall(QWidget):
             alpha = 0.18
             self._display_floor += alpha * (target_floor - self._display_floor)
             self._display_ceiling += alpha * (target_ceiling - self._display_ceiling)
-        span = max(self._display_ceiling - self._display_floor, MIN_DISPLAY_RANGE_DB)
+        span = max(self._display_ceiling - self._display_floor, minimum_range)
         norm = np.clip((row - self._display_floor) / span, 0.0, 1.0)
         norm = np.power(norm, 1.35)  # reserve yellow/white for actual signals
         pixel_freqs = np.linspace(freqs[0], freqs[-1], row.size)

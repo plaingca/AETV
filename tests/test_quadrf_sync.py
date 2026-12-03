@@ -231,6 +231,9 @@ def test_quadrf_occupied_snr_estimate_under_awgn():
     noise = np.random.default_rng(67).standard_normal((*gops.shape, 2), dtype=np.float32)
     noisy = gops + (noise[..., 0] + 1j * noise[..., 1]) * np.sqrt(noise_power / 2)
     assert estimate_quadrf_inband_snr(noisy) == pytest.approx(-6, abs=0.7)
+    rotated = noisy.copy()
+    rotated[:, QUADRF_NSYM:2 * QUADRF_NSYM] *= -1
+    assert estimate_quadrf_inband_snr(rotated) == pytest.approx(estimate_quadrf_inband_snr(noisy), abs=0.01)
 
 
 def test_quadrf_diverse_beacon_recovers_when_dc_is_erased():
