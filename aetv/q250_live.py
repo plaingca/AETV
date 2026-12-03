@@ -4,6 +4,8 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import math
+from queue import Empty, Full, Queue
+import threading
 import time
 
 import numpy as np
@@ -208,11 +210,10 @@ def _pluto(settings, receive):
 def receive_iq(settings, cancel):
     if settings.rx_source == "pluto":
         with _pluto(settings, True) as radio:
-            def blocks():
-                while not cancel.is_set():
-                    yield np.asarray(radio.rx(), np.complex64)[None] / 2048
-
-            yield blocks(), radio.sample_rate, settings.sdr_frequency_mhz * 1e6 - radio.rx_lo
+            rate = radio.sample_rate
+            offset = settings.sdr_frequency_mhz * 1e6 - radio.rx_lo
+            with _pluto_iq_buffer(radio, cancel) as blocks:
+                yield blocks, rate, offset
         return
     frequency = round(settings.sdr_frequency_mhz * 1e6)
     with QuadRF(settings.quadrf_rx_host) as radio:
@@ -220,6 +221,57 @@ def receive_iq(settings, cancel):
             offset = frequency - radio.get("Frequency", RX)
             with radio.stream(RX, (0, 1, 2, 3)) as (handle, mtu):
                 yield radio.receive(handle, mtu, cancel), rate, offset
+
+
+@contextmanager
+def _pluto_iq_buffer(radio, cancel):
+    """Keep USB DMA draining while the receiver searches for Q250 timing."""
+    pending = Queue(maxsize=64)
+    finished = threading.Event()
+    stopped = threading.Event()
+    gap = threading.Event()
+    errors = []
+
+    def capture():
+        try:
+            while not (stopped.is_set() or cancel.is_set()):
+                block = np.asarray(radio.rx(), np.complex64)[None] / np.float32(2048)
+                try:
+                    pending.put_nowait(block)
+                except Full:
+                    try:
+                        pending.get_nowait()
+                    except Empty:
+                        pass
+                    gap.set()
+                    pending.put_nowait(block)
+        except Exception as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    def consume():
+        while not cancel.is_set():
+            if gap.is_set():
+                gap.clear()
+                yield None
+            try:
+                yield pending.get(timeout=0.1)
+            except Empty:
+                if finished.is_set():
+                    if errors:
+                        raise errors[0]
+                    return
+
+    worker = threading.Thread(target=capture, name="aetv-pluto-iq", daemon=True)
+    worker.start()
+    try:
+        yield consume()
+    finally:
+        stopped.set()
+        worker.join(timeout=3)
+        if worker.is_alive():
+            raise TimeoutError("Pluto IQ read did not return before shutdown")
 
 
 def capture_q250(settings, cancel, receive_gop, preview, health):
@@ -231,6 +283,7 @@ def capture_q250(settings, cancel, receive_gop, preview, health):
         decoder = LiveQ250(channels)
         preroll = None
         batch, count = [], 0
+        health["captured_iq_samples"] = 0
         for block in blocks:
             if block is None:
                 health["source_discontinuities"] += 1
@@ -239,6 +292,7 @@ def capture_q250(settings, cancel, receive_gop, preview, health):
                 converter = _Downconverter(channels, rate, offset + settings.sdr_rx_correction_hz)
                 batch, count = [], 0
                 continue
+            health["captured_iq_samples"] += block.shape[-1]
             batch.append(block)
             count += block.shape[-1]
             if count < 8192:
