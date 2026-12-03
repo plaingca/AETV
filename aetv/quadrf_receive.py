@@ -77,8 +77,15 @@ def _capture_rate(path: Path, sample_rate: float | None) -> float:
 
 
 def _mix(iq: np.ndarray, offset_hz: float, rate: float) -> np.ndarray:
-    phase = (-2j * np.pi * offset_hz / rate) * np.arange(iq.shape[-1])
-    return iq * np.exp(phase).astype(np.complex64)
+    # A carrier's phase separates into the start of a block and the sample
+    # within it. Long acquisition sweeps only need one exponential per block.
+    size = iq.shape[-1]
+    width = 256
+    step = -2j * np.pi * offset_hz / rate
+    within = np.exp(step * np.arange(min(width, size)))
+    starts = np.exp(step * np.arange(0, size, width))
+    carrier = (starts[:, None] * within).ravel()[:size].astype(np.complex64)
+    return iq * carrier
 
 
 def _pilot_correct(iq: np.ndarray, rate: float) -> np.ndarray:

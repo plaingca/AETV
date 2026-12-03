@@ -181,8 +181,13 @@ class QuadRF:
     @contextmanager
     def stream(self, direction, channels):
         channel_array = (_S * len(channels))(*channels)
-        keys = (_C * 2)(b"remote:prot", b"remote:format")
-        values = (_C * 2)(b"tcp", b"CS8")
+        args = {b"remote:prot": b"tcp", b"remote:format": b"CS8"}
+        if direction == RX:
+            # Four CS8 channels share each TCP record. Larger records amortize
+            # the per-read cost without changing the radio's sample timeline.
+            args[b"remote:mtu"] = b"32768"
+        keys = (_C * len(args))(*args.keys())
+        values = (_C * len(args))(*args.values())
         kwargs = _Kwargs(len(keys), keys, values)
         handle = self.lib.SoapySDRDevice_setupStream(
             self.device, direction, b"CS8", channel_array, len(channels), c.byref(kwargs),
@@ -220,8 +225,9 @@ class QuadRF:
                 continue
             self.check(got, "read IQ")
             last = time.monotonic()
-            components = buffers[:, :got].astype(np.float32)
-            yield (components[..., 0] + 1j * components[..., 1]) / np.float32(128)
+            block = buffers[:, :got].astype(np.float32).view(np.complex64)[..., 0]
+            block *= np.float32(1 / 128)
+            yield block
 
     def write(self, handle, mtu, iq, cancel):
         flags = _I()

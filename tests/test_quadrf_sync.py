@@ -27,6 +27,34 @@ from aetv.quadrf_sync import (
 )
 
 
+@pytest.mark.parametrize("size", [1, 255, 256, 517, 131072])
+def test_carrier_mix_matches_sample_clock_across_blocks(size):
+    from aetv.quadrf_receive import _mix
+
+    rate, offset = 512000, -109321.25
+    iq = np.full((4, size), 0.75 + 0.5j, np.complex64)
+    reference = np.exp((-2j * np.pi * offset / rate) * np.arange(size))
+    np.testing.assert_allclose(_mix(iq, offset, rate), iq * reference, rtol=2e-6, atol=1e-7)
+
+
+def test_live_q250_recovers_a_short_burst_after_idle_searches():
+    from scipy import signal
+    from aetv.q250_live import BASE_RATE, LiveQ250, make_burst
+
+    rng = np.random.default_rng(43)
+    latents = rng.standard_normal((3, QUADRF_LATENTS_PER_GOP), dtype=np.float32)
+    body = signal.resample_poly(make_burst(latents, "QRF", 0.6, preroll=True), 2, 1)
+    # The burst arrives between scans on an already-running receiver.
+    idle = np.exp(2j * np.pi * 38000 / BASE_RATE * np.arange(2 * BASE_RATE + 19357))
+    iq = np.concatenate((0.015 * idle, body, np.zeros(BASE_RATE // 2))).astype(np.complex64)
+    receiver = LiveQ250(1)
+    recovered = [
+        gop.counter for start in range(0, len(iq), 32768)
+        for gop in receiver.feed(iq[None, start:start + 32768]) if gop.callsign == "QRF"
+    ]
+    assert recovered[-3:] == [0, 1, 2]
+
+
 def test_packaged_quadrf_receiver_acquires_four_channel_capture():
     from aetv.quadrf_smoke import quadrf_receive_smoke
 

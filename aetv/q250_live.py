@@ -25,10 +25,9 @@ from .soapy_remote import QuadRF, RX, TX
 
 BASE_RATE = 2 * QUADRF_FS
 RADIO_RATE = 8 * QUADRF_FS
-QUADRF_RX_RATE = RADIO_RATE
 RADIO_IF = 350_000
-PLUTO_RX_RATE = 4 * QUADRF_FS
-PLUTO_RX_IF = 180_000
+RX_RATE = 4 * QUADRF_FS
+RX_IF = 180_000
 PLUTO_RX_DMA_BUFFERS = 32
 PILOT_HZ = 110_000
 _GOP = 2 * QUADRF_GOP_SAMPLES
@@ -160,7 +159,11 @@ class LiveQ250:
             acquired.extend(self._search())
             if self.next is None:
                 self.buffer = self.buffer[:, -5 * _GOP:].copy()
-                self.search_after = self.buffer.shape[-1] + _GOP
+                # Each sweep covers four GOPs. Advance three on a miss so
+                # narrowband spurs on an idle receiver don't trigger four
+                # expensive sweeps per second and exhaust the live IQ queue.
+                # Retain earlier samples for recovery once the call is verified.
+                self.search_after = self.buffer.shape[-1] + 3 * _GOP
                 return acquired
         while self.next + self.step + 64 < self.buffer.shape[-1]:
             lo = max(0, round(self.next) - 64)
@@ -239,8 +242,8 @@ def _pluto(settings, receive):
             cleanup.callback(setattr, radio, name, getattr(radio, name))
         if not receive:
             cleanup.callback(stop_pluto_tx, radio)
-        radio.sample_rate = PLUTO_RX_RATE if receive else RADIO_RATE
-        tune = round(settings.sdr_frequency_mhz * 1e6 - (PLUTO_RX_IF if receive else RADIO_IF))
+        radio.sample_rate = RX_RATE if receive else RADIO_RATE
+        tune = round(settings.sdr_frequency_mhz * 1e6 - (RX_IF if receive else RADIO_IF))
         if receive:
             radio.rx_lo = tune
             radio.rx_rf_bandwidth = 1_200_000
@@ -282,7 +285,7 @@ def receive_iq(settings, cancel):
         return
     frequency = round(settings.sdr_frequency_mhz * 1e6)
     with QuadRF(settings.quadrf_rx_host) as radio:
-        with radio.configured(RX, frequency - RADIO_IF, QUADRF_RX_RATE, settings.quadrf_rx_gain) as rate:
+        with radio.configured(RX, frequency - RX_IF, RX_RATE, settings.quadrf_rx_gain) as rate:
             offset = frequency - radio.get("Frequency", RX)
             with radio.stream(RX, (0, 1, 2, 3)) as (handle, mtu):
                 def read(stop):

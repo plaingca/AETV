@@ -78,8 +78,9 @@ Q250 uses its guard pilot to acquire carrier offsets up to about 125 kHz
 and track drift during a burst. The manual RX correction in **RF details**
 shifts the center of that search by up to ±125 kHz in Q250 mode. The
 appropriate correction depends on the two radios' oscillators. I/Q capture runs
-independently of demodulation for both radios. The Pluto receiver uses 1.024 MS/s and larger
-IIO buffers to reduce sample loss during USB transfers.
+independently of demodulation for both radios. Both receivers sample at 1.024 MS/s.
+QuadRF sends the four antenna channels in larger TCP records, and Pluto uses
+buffered IIO transfers over USB.
 
 Live receive keeps up to eight verified GOPs waiting for inference and discards
 older queued GOPs if decoding falls behind. Decoder state restarts when the
