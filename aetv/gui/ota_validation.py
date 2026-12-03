@@ -192,11 +192,14 @@ def install_validation(window, app, config):
             tx_message=window.tx.engine.state.message,
             requested_gops=window.settings.gops,
             displayed_frames=len(state["displayed"]),
+            playout_health=dict(window.rx.preview.health),
             tx_timings=window.tx.engine.gop_timings,
             rx_health=window.rx.engine.health,
         )
         if video is not None:
             np.save(output / "received.npy", video)
+            state["received_frames"] = len(video)
+            state["video_pixel_range"] = int(video.max()) - int(video.min())
         np.save(output / "sent-latents.npy", np.asarray(sent))
         np.save(output / "received-latents.npy", np.asarray(received))
         window.grab().save(str(output / "gui.png"))
@@ -210,11 +213,17 @@ def install_validation(window, app, config):
             state["correct_chronology"] = bool(
                 np.array_equal(similarity.argmax(1), np.arange(len(tx)))
             )
+        displayed = state["displayed_frames"] == len(source)
+        if mode.name == "Q250":
+            displayed = (state["displayed_frames"] > 0
+                         and state["displayed_frames"] + state["playout_health"]["trimmed_frames"] == len(source)
+                         and state.get("received_frames") == len(source)
+                         and state.get("video_pixel_range", 0) > 0)
         state["passed"] = bool(
             not state["errors"]
             and state["gops"] == window.settings.gops
             and state["tx_phase"] == "done"
-            and state["displayed_frames"] == len(source)
+            and displayed
             and state.get("correct_chronology", False)
             and min(state.get("latent_cosines", [0])) > 0.8
         )

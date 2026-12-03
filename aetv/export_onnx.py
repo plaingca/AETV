@@ -142,7 +142,7 @@ class _OnnxMeanPool3d(nn.Module):
     """Fast ReduceMean replacement for AdaptiveAvgPool3d(1) in ORT CUDA / TensorRT."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x.mean(dim=(2, 3, 4), keepdim=True)
+        return x.float().mean(dim=(2, 3, 4), keepdim=True).to(x.dtype)
 
 
 def _optimize_3d_modules_for_onnx(module: nn.Module) -> None:

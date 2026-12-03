@@ -744,7 +744,7 @@ class TxEngine:
         # A receiver needs three complete pilot-timed GOPs for acquisition.
         # Extend very short clips with their final GOP to carry that preamble.
         latents.extend([latents[-1]] * max(0, 3 - len(latents)))
-        burst = make_burst(latents, settings.callsign, settings.tx_level)
+        burst = make_burst(latents, settings.callsign, settings.tx_level, preroll=True)
         label = "QuadRF" if settings.tx_backend == "quadrf" else "Pluto"
         complete = transmit_q250(
             burst, settings, self._cancel,
@@ -1620,7 +1620,7 @@ class RxEngine:
         self._last_result = None
         with self._q250_video_lock:
             self._q250_video.clear()
-        if codec.mode.name == "Q250":
+        if settings.mode == "Q250":
             problems = settings.validate(radio_tx=False)
             if problems:
                 raise ValueError(problems[0])
@@ -1801,7 +1801,11 @@ class RxEngine:
                     with self.station.codec_lock:
                         if last != (gop.callsign, (gop.counter - 1) & MAX_FRAME_COUNTER):
                             codec.reset_rx_state()
+                        started = time.perf_counter()
                         decoded = codec.decode_gop(latents, reliability)
+                    self.health["decode_max_ms"] = max(
+                        self.health["decode_max_ms"], (time.perf_counter() - started) * 1000,
+                    )
                     last = (gop.callsign, gop.counter)
                     if self._stop.is_set():
                         return

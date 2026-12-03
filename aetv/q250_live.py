@@ -26,6 +26,7 @@ QUADRF_RX_RATE = RADIO_RATE
 RADIO_IF = 350_000
 PILOT_HZ = 110_000
 _GOP = 2 * QUADRF_GOP_SAMPLES
+_PREROLL_GOPS = 4
 
 
 @dataclass
@@ -228,11 +229,13 @@ def capture_q250(settings, cancel, receive_gop, preview, health):
             raise RuntimeError(f"Unexpected Q250 hardware rate {rate:g} S/s")
         converter = _Downconverter(channels, rate, offset + settings.sdr_rx_correction_hz)
         decoder = LiveQ250(channels)
+        preroll = None
         batch, count = [], 0
         for block in blocks:
             if block is None:
                 health["source_discontinuities"] += 1
                 decoder = LiveQ250(channels)
+                preroll = None
                 converter = _Downconverter(channels, rate, offset + settings.sdr_rx_correction_hz)
                 batch, count = [], 0
                 continue
@@ -244,13 +247,20 @@ def capture_q250(settings, cancel, receive_gop, preview, health):
             preview.write(base[0])
             batch, count = [], 0
             for gop in decoder.feed(base):
+                if preroll is None:
+                    preroll = gop.counter > MAX_FRAME_COUNTER - _PREROLL_GOPS
+                if preroll:
+                    if gop.counter > MAX_FRAME_COUNTER - _PREROLL_GOPS:
+                        continue
+                    preroll = False
                 receive_gop(gop)
 
 
-def make_burst(latents, callsign, level):
+def make_burst(latents, callsign, level, *, preroll=False):
     pilot = np.exp(2j * np.pi * (PILOT_HZ / QUADRF_FS) * np.arange(QUADRF_GOP_SAMPLES))
     gops = []
-    for index, latent in enumerate(latents):
+    lead = _PREROLL_GOPS if preroll else 0
+    for index, latent in enumerate([latents[0]] * lead + list(latents), start=-lead):
         iq = modulate_q250(latent)
         iq = add_quadrf_beacons(iq, diversity=True, counter_offset=index, callsign=callsign)[0]
         iq += np.asarray(0.35 * pilot, np.complex64)

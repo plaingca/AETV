@@ -46,6 +46,7 @@ dev = [
     { name = "pytest" },
 ]
 gui = [
+    { name = "onnx" },
     { name = "onnxruntime" },
     { name = "opencv-python" },
     { name = "pyadi-iio" },
@@ -80,6 +81,7 @@ requires-dist = [
     { name = "imageio-ffmpeg", specifier = "==0.6.0" },
     { name = "lpips", marker = "extra == 'train'", specifier = ">=0.1.4" },
     { name = "numpy", specifier = ">=1.24" },
+    { name = "onnx", marker = "extra == 'gui'", specifier = ">=1.17" },
     { name = "onnx", marker = "extra == 'train'", specifier = ">=1.17" },
     { name = "onnxruntime", marker = "extra == 'gui'", specifier = ">=1.20,<1.24" },
     { name = "opencv-python", marker = "extra == 'gui'", specifier = ">=4.8" },

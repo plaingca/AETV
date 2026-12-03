@@ -603,6 +603,16 @@ class AETVCodec:
             else ["CPUExecutionProvider"]
         )
         options = ort.SessionOptions()
+        decoder_model = str(decoder_path)
+        if mode_name == "Q250" and self._onnx_dtype == np.float16 and (use_cuda or use_dml):
+            from .q250_onnx import decoder_with_fp32_pooling
+
+            corrected_decoder = decoder_with_fp32_pooling(decoder_path)
+            if corrected_decoder is not None:
+                decoder_model = corrected_decoder
+                options.add_session_config_entry(
+                    "session.model_external_initializers_file_folder_path", str(decoder_path.parent)
+                )
         configured_threads = os.environ.get("AETV_CPU_THREADS") or ("8" if mode_name == "AC16" else None)
         if configured_threads and not use_dml:
             options.intra_op_num_threads = max(1, int(configured_threads))
@@ -656,7 +666,7 @@ class AETVCodec:
                     str(encoder_path), sess_options=options, providers=enc_providers
                 )
                 self._decoder_session = ort.InferenceSession(
-                    str(decoder_path), sess_options=options, providers=dec_providers
+                    decoder_model, sess_options=options, providers=dec_providers
                 )
                 use_trt = all(
                     "TensorrtExecutionProvider" in s.get_providers()
@@ -670,14 +680,14 @@ class AETVCodec:
                         str(encoder_path), sess_options=options, providers=providers
                     )
                     self._decoder_session = ort.InferenceSession(
-                        str(decoder_path), sess_options=options, providers=providers
+                        decoder_model, sess_options=options, providers=providers
                     )
             else:
                 self._encoder_session = ort.InferenceSession(
                     str(encoder_path), sess_options=options, providers=providers
                 )
                 self._decoder_session = ort.InferenceSession(
-                    str(decoder_path), sess_options=options, providers=providers
+                    decoder_model, sess_options=options, providers=providers
                 )
         if use_cuda and any("CUDAExecutionProvider" not in session.get_providers()
                             for session in (self._encoder_session, self._decoder_session)):
@@ -897,6 +907,11 @@ class AETVCodec:
                         "has_state": has_state,
                     },
                 )
+                if self.mode.name == "Q250" and not all(
+                    np.isfinite(value).all() for value in (recon, nz0, nz1, nrgb, nconf)
+                ):
+                    self.reset_rx_state()
+                    raise RuntimeError("Q250 inference returned non-finite video or decoder state")
                 self._rx_state = (nz0, nz1, nrgb, nconf)
                 return _to_uint8_numpy(np.asarray(recon[0], dtype=np.float32))
             recon = self._decoder_session.run(

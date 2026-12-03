@@ -184,6 +184,7 @@ class TransmitPanel(QWidget):
         self.mode.setCurrentIndex(max(0, self.mode.findData(selected)))
         self.mode.blockSignals(previous)
         self.gops.setValue(settings.gops)
+        self.gops.setSuffix(" GOP" if settings.mode == "Q250" else " s")
         level = max(0.05, min(1.0, settings.tx_level))
         self.level_db.setValue(20.0 * math.log10(level))
         profile = settings.tx_channel_profile
@@ -533,7 +534,8 @@ class TransmitPanel(QWidget):
                 (self.station.settings.clip_paths or [])[: len(self.clip_grid.cells)]
             ):
                 if path:
-                    edit = ClipEdit(str(path), 0.0, float(self.gops.value()), "crop")
+                    mode = AETV_MODES[self.station.settings.mode]
+                    edit = ClipEdit(str(path), 0.0, self.gops.value() * mode.gop_frames / mode.fps, "crop")
                     self._clip_edits[index] = edit
                     self._show_clip_edit(index, edit)
 
@@ -671,12 +673,13 @@ class TransmitPanel(QWidget):
         self, index: int, path: str, initial: ClipEdit | None
     ) -> None:
         mode_name = self._selected_mode_name()
+        mode = AETV_MODES[mode_name]
         try:
             dialog = ClipEditorDialog(
                 path,
-                AETV_MODES[mode_name],
+                mode,
                 initial=initial,
-                default_duration_s=float(self.gops.value()),
+                default_duration_s=self.gops.value() * mode.gop_frames / mode.fps,
                 parent=self,
             )
         except Exception as error:
@@ -696,8 +699,7 @@ class TransmitPanel(QWidget):
     def _show_clip_edit(self, index: int, edit: ClipEdit) -> None:
         cell = self.clip_grid.cells[index]
         cell.set_path(edit.path)
-        seconds = max(1, int(edit.duration_s))
-        cell.name.setText(f"{Path(edit.path).stem} · {seconds}s")
+        cell.name.setText(f"{Path(edit.path).stem} · {edit.duration_s:g}s")
 
     def _activate_clip(self, index: int) -> None:
         cell = self.clip_grid.cells[index]
@@ -801,7 +803,8 @@ class TransmitPanel(QWidget):
             if self._clip_tokens.get(index) != generation:
                 continue
             try:
-                n_gops = max(1, int(edit.duration_s))
+                mode = AETV_MODES[mode_name]
+                n_gops = max(1, int(edit.duration_s * mode.fps / mode.gop_frames + 1e-8))
                 prepared = self.engine.prepare_clip(
                     edit.path,
                     mode_name,
@@ -998,6 +1001,8 @@ class TransmitPanel(QWidget):
             "analog_av" if selected in {"V8_AV", "AC16_AV"} else "video"
         )
         self.station.settings.waveform_mode = waveform_mode
+        if hasattr(self, "gops"):
+            self.gops.setSuffix(" GOP" if base_mode == "Q250" else " s")
         if hasattr(self, "_sync_av_controls"):
             self._sync_av_controls()
         self._restart_preview(index)
