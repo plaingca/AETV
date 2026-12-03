@@ -15,6 +15,7 @@ import queue
 import re
 import wave
 from dataclasses import dataclass
+from collections import deque
 from enum import Enum
 from pathlib import Path
 
@@ -499,6 +500,9 @@ class TxEngine:
         try:
             codec = self.station.require_codec()
             n_gops = settings.gops
+            if codec.mode.name == "Q250":
+                with self.station.codec_lock:
+                    codec.reset_tx_state()
             if isinstance(source, PreparedClip):
                 if source.mode_name != codec.mode.name:
                     raise RuntimeError(
@@ -571,6 +575,9 @@ class TxEngine:
                         yield latent
 
                 encoded_gops = encoded_gops()
+
+            if codec.mode.name == "Q250":
+                return self._q250_send(encoded_gops)
 
             chunks = modulate_continuous_chunks(
                 encoded_gops,
@@ -720,6 +727,33 @@ class TxEngine:
             self._on_error(str(error))
             self._set(TxPhase.FAILED, self.state.progress, str(error))
             return False
+
+    def _q250_send(self, encoded_gops) -> bool:
+        from .q250_live import make_burst, transmit_q250
+
+        settings = self.station.settings
+        if settings.tx_channel_profile != "radio":
+            raise ValueError("Select the Radio channel for Q250")
+        problems = settings.validate(receive=False)
+        if problems:
+            raise ValueError(problems[0])
+        latents = list(encoded_gops)
+        if self._cancel.is_set() or not latents:
+            self._set(TxPhase.CANCELLED, self.state.progress, "cancelled")
+            return False
+        # A receiver needs three complete pilot-timed GOPs for acquisition.
+        # Extend very short clips with their final GOP to carry that preamble.
+        latents.extend([latents[-1]] * max(0, 3 - len(latents)))
+        burst = make_burst(latents, settings.callsign, settings.tx_level)
+        label = "QuadRF" if settings.tx_backend == "quadrf" else "Pluto"
+        complete = transmit_q250(
+            burst, settings, self._cancel,
+            lambda progress: self._set(TxPhase.SENDING, progress, f"{label} transmitting Q250"),
+        )
+        self._set(TxPhase.DONE if complete else TxPhase.CANCELLED,
+                  1.0 if complete else self.state.progress,
+                  f"{label} off · {'sent' if complete else 'cancelled'}")
+        return complete
 
     def _sdr_send(self, chunks, fs: int, *, max_seconds: float, done: str | None = None) -> bool:
         from .sdr import transmit_pluto
@@ -1555,6 +1589,9 @@ class RxEngine:
         self._voice_history: RingBuffer | None = None
         self._av_program: ProgramAudio | None = None
         self._av_playout: PairedAVPlayout | None = None
+        self._q250_capture_thread: threading.Thread | None = None
+        self._q250_video = deque(maxlen=300)
+        self._q250_video_lock = threading.Lock()
         self.health = {}
         self._last_health = 0.0
 
@@ -1581,6 +1618,14 @@ class RxEngine:
         self.last_video = None
         self.last_audio = None
         self._last_result = None
+        with self._q250_video_lock:
+            self._q250_video.clear()
+        if codec.mode.name == "Q250":
+            problems = settings.validate(radio_tx=False)
+            if problems:
+                raise ValueError(problems[0])
+            self._start_q250(codec)
+            return
         composite = settings.waveform_mode == "analog_av"
         capture_rate = waveform_sample_rate(settings)
         self.ring = RingBuffer(settings.buffer_seconds, capture_rate)
@@ -1711,8 +1756,77 @@ class RxEngine:
         self._thread = threading.Thread(target=self._loop, name="aetv-rx", daemon=True)
         self._thread.start()
 
+    def _start_q250(self, codec) -> None:
+        from dataclasses import replace
+        from .q250_live import BASE_RATE, capture_q250, demodulate_quadrf_rx
+        from .sdr import IQPreview
+
+        settings = replace(self.station.settings)
+        pending = queue.Queue(maxsize=8)
+        self.health["decode_queue_drops"] = 0
+        preview = IQPreview(BASE_RATE, settings.sdr_frequency_mhz * 1e6, codec.mode)
+        preview.lo_hz = preview.frequency_hz
+        self._on_ring(preview)
+        self.state = RxState(listening=True, source=settings.rx_source, message="Listening for Q250 I/Q")
+        self._on_state(self.state)
+
+        def enqueue(gop):
+            if pending.full():
+                try:
+                    pending.get_nowait()
+                    self.health["decode_queue_drops"] += 1
+                except queue.Empty:
+                    pass
+            pending.put_nowait(gop)
+
+        def capture():
+            try:
+                capture_q250(settings, self._stop, enqueue, preview, self.health)
+            except Exception as error:
+                if not self._stop.is_set():
+                    self._on_error(str(error))
+                self._stop.set()
+
+        def decode():
+            last = None
+            from .beacon import MAX_FRAME_COUNTER
+
+            try:
+                while not self._stop.is_set():
+                    try:
+                        gop = pending.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    latents, reliability = demodulate_quadrf_rx(gop.iq)
+                    with self.station.codec_lock:
+                        if last != (gop.callsign, (gop.counter - 1) & MAX_FRAME_COUNTER):
+                            codec.reset_rx_state()
+                        decoded = codec.decode_gop(latents, reliability)
+                    last = (gop.callsign, gop.counter)
+                    if self._stop.is_set():
+                        return
+                    with self._q250_video_lock:
+                        self._q250_video.append(decoded)
+                    self._shown_gops += 1
+                    self._last_result = gop
+                    self._update_from_result(gop, decoded)
+            except Exception as error:
+                if not self._stop.is_set():
+                    self._on_error(str(error))
+                self._stop.set()
+
+        self._thread = threading.Thread(target=decode, name="aetv-q250-decode", daemon=True)
+        self._q250_capture_thread = threading.Thread(target=capture, name="aetv-q250-capture", daemon=True)
+        self._thread.start()
+        self._q250_capture_thread.start()
+
     def stop(self) -> None:
         self._stop.set()
+        q250 = self._q250_capture_thread is not None
+        if q250:
+            self._q250_capture_thread.join(timeout=10)
+            if self._q250_capture_thread.is_alive():
+                raise TimeoutError("Q250 hardware has not finished releasing its receive stream")
         if self._sdr is not None:
             try:
                 self._sdr.stop()
@@ -1734,8 +1848,11 @@ class RxEngine:
             self._flex = None
         thread = self._thread
         if thread is not None:
-            thread.join(timeout=4.0)
+            thread.join(timeout=30.0 if q250 else 4.0)
+            if q250 and thread.is_alive():
+                raise TimeoutError("Q250 inference has not returned")
         self._thread = None
+        self._q250_capture_thread = None
         if self._audio_playback is not None:
             try:
                 self._audio_playback.close()
@@ -1748,8 +1865,10 @@ class RxEngine:
         self._voice_history = None
         self._av_program = None
         self._av_playout = None
-        if self.station.settings.autosave and self.last_video is not None and self._last_result is not None:
-            self._autosave(self.last_video, self._last_result)
+        if self.station.settings.autosave and self._last_result is not None:
+            video = self._received_video()
+            if video is not None:
+                self._autosave(video, self._last_result)
         self.ring = None
         if self._iq_recorder is not None:
             self._iq_recorder.close()
@@ -2121,14 +2240,20 @@ class RxEngine:
             self._on_error(f"autosave failed: {error}")
 
     def save_current(self, path: Path | None = None) -> Path | None:
-        if self.last_video is None:
+        video = self._received_video()
+        if video is None:
             return None
         return self.save_video(
-            self.last_video,
+            video,
             path,
             audio=self.last_audio,
             audio_rate=NATIVE_AETV_FS,
         )
+
+    def _received_video(self):
+        with self._q250_video_lock:
+            q250 = tuple(self._q250_video)
+        return np.concatenate(q250) if q250 else self.last_video
 
     def save_video(
         self,

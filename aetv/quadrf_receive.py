@@ -20,6 +20,7 @@ from .quadrf_waveform import (
     QUADRF_ACTIVE_BINS,
     QUADRF_FS,
     QUADRF_GOP_SAMPLES,
+    QUADRF_LATENTS_PER_GOP,
     QUADRF_NACTIVE,
     QUADRF_NCP,
     QUADRF_NFFT,
@@ -36,6 +37,27 @@ _PILOT_PHASE = _LAYOUT["zc"].conj()
 _GOP_BODY = QUADRF_TOTAL_SYMS * QUADRF_NSYM
 _TRACKING_PILOT_HZ = 110_000
 _IQ_BYTES_PER_SAMPLE = 4 * 2 * 2
+
+
+def modulate_q250(latents: np.ndarray) -> np.ndarray:
+    """Generate Q250 DFT-s-OFDM I/Q for the portable transmitter."""
+    latents = np.asarray(latents, dtype=np.float32).reshape(-1, QUADRF_LATENTS_PER_GOP)
+    latents = latents / np.sqrt(np.mean(latents**2, axis=-1, keepdims=True) + 1e-8)
+    pairs = (latents[:, ::2] + 1j * latents[:, 1::2]) / np.sqrt(2)
+    spread = np.empty((len(latents), _LAYOUT["re_map"].size), dtype=np.complex64)
+    spread[:, _LAYOUT["re_map"]] = pairs[:, None, :] * _LAYOUT["re_sign"]
+
+    grid = np.zeros((len(latents), QUADRF_TOTAL_SYMS, QUADRF_NFFT), dtype=np.complex64)
+    grid[:, :2, QUADRF_ACTIVE_BINS] = _LAYOUT["zc"]
+    grid[:, _LAYOUT["pilot_pos"][:, None], QUADRF_ACTIVE_BINS] = _LAYOUT["zc"]
+    data = spread.reshape(len(latents), -1, QUADRF_NACTIVE)
+    grid[:, _LAYOUT["data_pos"][:, None], QUADRF_ACTIVE_BINS] = fft.fftshift(
+        fft.fft(data, axis=-1, norm="ortho"), axes=-1,
+    )
+    body = fft.ifft(grid, axis=-1, norm="ortho")
+    framed = np.concatenate([body[..., -QUADRF_NCP:], body], axis=-1).reshape(len(latents), -1)
+    framed = np.pad(framed, ((0, 0), (0, QUADRF_GOP_SAMPLES - framed.shape[1])))
+    return framed / np.sqrt(np.mean(np.abs(framed)**2, axis=-1, keepdims=True) + 1e-8)
 
 
 def _capture_rate(path: Path, sample_rate: float | None) -> float:
@@ -67,7 +89,7 @@ def _pilot_correct(iq: np.ndarray, rate: float) -> np.ndarray:
     decimation = max(1, round(rate / 4000))
     short = tracked[:, ::decimation]
     eigenvalues, vectors = np.linalg.eigh(short @ short.conj().T)
-    if eigenvalues[-1] <= 2 * eigenvalues[-2]:
+    if len(eigenvalues) > 1 and eigenvalues[-1] <= 2 * eigenvalues[-2]:
         return iq
     pilot = vectors[:, -1].conj() @ tracked
     amplitude = np.abs(pilot)

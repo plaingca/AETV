@@ -823,7 +823,13 @@ class AETVCodec:
 
     def reset_state(self) -> None:
         """Clear cross-GOP recurrent state on stream start or discontinuity."""
+        self.reset_tx_state()
+        self.reset_rx_state()
+
+    def reset_tx_state(self) -> None:
         self._tx_state = None
+
+    def reset_rx_state(self) -> None:
         self._rx_state = None
 
     def encode_gop(self, frames: np.ndarray) -> np.ndarray:

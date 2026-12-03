@@ -79,6 +79,7 @@ def _rx_runtime_config(settings: StationSettings) -> tuple:
     return (
         settings.rx_source,
         settings.sdr_frequency_mhz, settings.pluto_uri, settings.rtl_serial,
+        settings.quadrf_rx_host, settings.quadrf_rx_gain,
         settings.pluto_rx_gain, settings.rtl_rx_gain,
         settings.hackrf_serial, settings.hackrf_rx_lna_gain, settings.hackrf_rx_vga_gain,
         settings.sdr_rx_correction_hz, settings.sdr_auto_correct,
@@ -474,7 +475,10 @@ class MainWindow(QMainWindow):
         from dataclasses import replace
         candidate = replace(self.settings, **values)
         candidate.rx_source = self.rx.source.currentData()
-        problems = candidate.validate(radio_tx=True, receive=True)
+        problems = candidate.validate(
+            radio_tx=candidate.mode != "Q250" or candidate.tx_backend != "audio",
+            receive=candidate.mode != "Q250" or candidate.rx_source in {"pluto", "quadrf"},
+        )
         if problems:
             self.rx.status.setText(problems[0])
             return
@@ -635,6 +639,16 @@ class MainWindow(QMainWindow):
             self.settings.tx_backend in {"pluto", "hackrf"}
             and self.settings.rx_source in {"pluto", "rtlsdr", "hackrf"}
             and not (self.settings.tx_backend == "hackrf" and self.settings.rx_source == "hackrf"))
+        if self.settings.mode == "Q250":
+            tx, rx = self.settings.tx_backend, self.settings.rx_source
+            if tx == rx == "quadrf":
+                from aetv.soapy_remote import same_endpoint
+
+                simultaneous_rx = not same_endpoint(
+                    self.settings.quadrf_tx_host, self.settings.quadrf_rx_host,
+                )
+            else:
+                simultaneous_rx = {tx, rx} == {"pluto", "quadrf"}
         if self.rx.listening() and (emulating or not simultaneous_rx):
             self.rx.stop()
             self._resume_rx = True

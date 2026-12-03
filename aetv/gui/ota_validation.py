@@ -16,6 +16,7 @@ import numpy as np
 from PySide6.QtCore import QTimer
 
 from aetv.codec import sha256_file
+from aetv.config import AETV_MODES
 from aetv.settings import StationSettings
 
 
@@ -37,6 +38,12 @@ def load_validation(path):
         gops=gops,
         torch_device=config.get("device", "cpu"),
         pluto_uri=config.get("pluto_uri", "ip:192.168.2.1"),
+        quadrf_tx_host=config.get("quadrf_tx_host", "quadrf.local"),
+        quadrf_rx_host=config.get("quadrf_rx_host", "quadrf.local"),
+        quadrf_tx_gain=float(config.get("quadrf_tx_gain", 0)),
+        quadrf_rx_gain=float(config.get("quadrf_rx_gain", 45)),
+        checkpoint=config.get("checkpoint", ""),
+        callsign=config.get("callsign", "N0CALL"),
         rtl_serial=config.get("rtl_serial", "1001"),
         hackrf_serial=config.get("hackrf_serial", ""),
         hackrf_tx_gain=int(config.get("hackrf_tx_gain", 0)),
@@ -56,8 +63,15 @@ def load_validation(path):
         av_microphone_mix=0,
     )
     problems = settings.validate()
-    if settings.tx_backend not in {"pluto", "hackrf"}:
-        problems.append("OTA validation requires a Pluto or HackRF transmitter")
+    if settings.tx_backend not in {"pluto", "hackrf", "quadrf"}:
+        problems.append("OTA validation requires a Pluto, HackRF or QuadRF transmitter")
+    if settings.mode == "Q250" and gops < 3:
+        problems.append("Q250 OTA validation needs at least three GOPs")
+    if settings.mode == "Q250" and settings.rx_source == settings.tx_backend:
+        from aetv.soapy_remote import same_endpoint
+
+        if settings.tx_backend == "pluto" or same_endpoint(settings.quadrf_tx_host, settings.quadrf_rx_host):
+            problems.append("Q250 OTA validation needs separate TX and RX radios")
     if settings.tx_backend == "hackrf" and settings.rx_source == "hackrf":
         problems.append("HackRF is half duplex; OTA validation needs a separate Pluto or RTL receiver")
     if problems:
@@ -72,12 +86,13 @@ def install_validation(window, app, config):
     output = Path(config["output"])
     output.mkdir(parents=True, exist_ok=False)
     source_path = Path(config["source"])
-    source = np.load(source_path, mmap_mode="r")[: window.settings.gops * 10]
+    mode = AETV_MODES[window.settings.mode]
+    source = np.load(source_path, mmap_mode="r")[: window.settings.gops * mode.gop_frames]
     if (
-        source.shape != (window.settings.gops * 10, 144, 256, 3)
+        source.shape != (window.settings.gops * mode.gop_frames, mode.height, mode.width, 3)
         or source.dtype != np.uint8
     ):
-        raise ValueError("Expected AC16 RGB source frames")
+        raise ValueError(f"Expected {mode.name} RGB source frames")
     started = time.monotonic()
     state = dict(
         source_sha256=sha256_file(source_path),
@@ -89,6 +104,10 @@ def install_validation(window, app, config):
                 "tx_backend",
                 "sdr_frequency_mhz",
                 "pluto_uri",
+                "quadrf_rx_host",
+                "quadrf_tx_host",
+                "quadrf_rx_gain",
+                "quadrf_tx_gain",
                 "rtl_serial",
                 "hackrf_serial",
                 "hackrf_tx_gain",
@@ -130,7 +149,7 @@ def install_validation(window, app, config):
 
         def feed():
             for index, frame in enumerate(source):
-                deadline = epoch + index / 10
+                deadline = epoch + index / mode.fps
                 if cancel.wait(max(0, deadline - time.monotonic())):
                     return
                 state["input_frames"].append(
@@ -166,7 +185,7 @@ def install_validation(window, app, config):
         window.tx.cancel()
         if window.tx._thread is not None:
             window.tx._thread.join(timeout=8)
-        video = window.rx.engine.last_video
+        video = window.rx.engine._received_video()
         state.update(
             gops=window.rx.engine.state.gops,
             tx_phase=window.tx.engine.state.phase.value,
@@ -174,6 +193,7 @@ def install_validation(window, app, config):
             requested_gops=window.settings.gops,
             displayed_frames=len(state["displayed"]),
             tx_timings=window.tx.engine.gop_timings,
+            rx_health=window.rx.engine.health,
         )
         if video is not None:
             np.save(output / "received.npy", video)

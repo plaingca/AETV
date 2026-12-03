@@ -51,6 +51,7 @@ def main() -> None:
     parser.add_argument("--json", type=Path, help="also write machine-readable results")
     parser.add_argument("--sdr-smoke", action="store_true", help="check bundled RTL-SDR, Pluto and HackRF transports without opening hardware")
     parser.add_argument("--quadrf-smoke", action="store_true", help="check four-channel Q250 IQ acquisition and demodulation")
+    parser.add_argument("--soapy-smoke", action="store_true", help="also load the packaged SoapySDR client without opening a radio")
     parser.add_argument(
         "--video-save-smoke",
         type=Path,
@@ -64,7 +65,13 @@ def main() -> None:
     if args.quadrf_smoke:
         from aetv.quadrf_smoke import quadrf_receive_smoke
 
-        text = json.dumps(quadrf_receive_smoke(), indent=2) + "\n"
+        result = quadrf_receive_smoke()
+        if args.soapy_smoke:
+            from aetv.soapy_remote import _runtime
+
+            _runtime()
+            result["soapy_remote_loaded"] = True
+        text = json.dumps(result, indent=2) + "\n"
         print(text, end="")
         if args.json:
             args.json.write_text(text, encoding="utf-8")

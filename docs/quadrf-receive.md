@@ -51,3 +51,30 @@ compatible NVIDIA driver.
 
 See the [ScaleRF QuadRF documentation](https://scalerf.com/docs/) for the radio
 and SoapySDR setup.
+
+## Live receive and transmit in the GUI
+
+1. Load the **Q250** model. A GPU is needed to keep up with continuous
+   16 fps inference. Select **QuadRF** or **PlutoSDR** under **Receive**.
+2. In **RF details**, enter the QuadRF RX address and gain if using QuadRF.
+   Set **RF center** to the Q250 signal's on-air center, then apply the RF
+   settings. Keep the QuadRF wired to the workstation's network.
+3. Click **Listen** to receive. The waterfall shows the tuned baseband and
+   video appears after Q250 timing and the transmitted callsign are verified.
+4. For transmit, select the **Radio** route and choose **QuadRF** or
+   **PlutoSDR** under **Transmit via**. Enter the QuadRF TX address and gain
+   or the Pluto URI and gain, then apply. Q250 encodes the requested clip
+   before it keys the radio.
+
+The two QuadRF address fields are independent. A QuadRF and a Pluto can be
+selected in either direction, or you can enter two different QuadRF addresses.
+With distinct radios, the GUI leaves receive running during transmit. For
+QuadRF use the radio's existing SoapySDRServer, usually at
+`quadrf.local:55132`. Close any app that is using the same radio stream before
+opening it in AETV. When using a Pluto for 5.8 GHz, its hardware and firmware
+must support that frequency.
+
+Live receive keeps up to eight verified GOPs waiting for inference and discards
+older queued GOPs if decoding falls behind. Decoder state restarts when the
+counter sequence breaks. Q250 transmission through QuadRF uses its first TX
+antenna.

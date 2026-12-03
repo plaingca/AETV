@@ -84,7 +84,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libhamlib-utils libiio-dev rtl-sdr cmake libusb-1.0-0-dev libsoapysdr-dev
+          sudo apt-get install --yes libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libhamlib-utils libiio-dev rtl-sdr cmake libusb-1.0-0-dev libsoapysdr-dev soapysdr0.8-module-remote
 
       - name: Build QuadRF capture helper against SoapySDR
         if: runner.os == 'Linux'

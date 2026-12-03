@@ -97,7 +97,7 @@ def acquire_quadrf_bookends(
 
 
 def add_quadrf_beacons(
-    gops: np.ndarray, *, diversity: bool = False, counter_offset: int = 0,
+    gops: np.ndarray, *, diversity: bool = False, counter_offset: int = 0, callsign: str = BEACON_CALLSIGN,
 ) -> np.ndarray:
     """Place two copies of the V8 beacon on the spare DC resource element."""
     frames = gops.copy()
@@ -105,7 +105,7 @@ def add_quadrf_beacons(
         len(frames), QUADRF_TOTAL_SYMS, QUADRF_NSYM
     )
     for i, frame in enumerate(symbols):
-        chips = encode_superframe((counter_offset + i) & MAX_FRAME_COUNTER, BEACON_CALLSIGN, BEACON_MODE)
+        chips = encode_superframe((counter_offset + i) & MAX_FRAME_COUNTER, callsign, BEACON_MODE)
         copies = np.tile(chips, 2).astype(np.float32)
         frame[_BEACON_POS] += (BEACON_AMPLITUDE * copies)[:, None]
         if diversity:
@@ -249,22 +249,8 @@ def acquire_quadrf_timing(
     iq: np.ndarray, n_gops: int, *, min_confidence: float = 3.5,
 ) -> tuple[float, float, list[float], np.ndarray]:
     """Use the repeated ZC pilot pattern for burst timing and track sample drift."""
-    ref = np.zeros(QUADRF_NFFT, np.complex64)
-    ref[QUADRF_ACTIVE_BINS] = _LAYOUT["zc"]
-    ref = np.fft.ifft(ref).astype(np.complex64)
-    ref = np.r_[ref[-QUADRF_NCP:], ref]
-    corr = signal.oaconvolve(iq, ref[None, ::-1].conj(), axes=-1, mode="valid")
-    power = np.sum(np.abs(corr) ** 2, axis=0)
-    # Match the two preamble symbols and the first eight DMRS symbols.
-    # The unequal pilot spacings disambiguate the GOP boundary, and summing
-    # power lets pilots contribute even when their residual phases differ.
-    offsets = np.r_[0, 1, _PILOT_POS[:8]] * QUADRF_NSYM
-    size = len(power) - int(offsets[-1])
-    if size <= 0:
-        raise RuntimeError("Capture too short for QuadRF pilot timing")
-    metric = np.zeros(size, np.float32)
-    for offset in offsets:
-        metric += power[offset:offset + size]
+    metric = quadrf_timing_metric(iq)
+    size = len(metric)
     floor = max(float(np.median(metric)), 1e-15)
     smooth = ndimage.maximum_filter1d(metric, size=5)
     max_start = min(size - 1, len(iq[0]) - n_gops * (QUADRF_GOP_SAMPLES - 16))
@@ -310,3 +296,24 @@ def acquire_quadrf_timing(
     if np.median(np.abs(residual)) > 3.0:
         raise QuadRFLockError("QuadRF GOP pilots disagree with the sample-clock fit")
     return start, step * QUADRF_FS / QUADRF_GOP_SAMPLES, confidence, metric
+
+
+def quadrf_timing_metric(iq: np.ndarray) -> np.ndarray:
+    """Correlate the repeated preamble and first staggered pilots."""
+    ref = np.zeros(QUADRF_NFFT, np.complex64)
+    ref[QUADRF_ACTIVE_BINS] = _LAYOUT["zc"]
+    ref = np.fft.ifft(ref).astype(np.complex64)
+    ref = np.r_[ref[-QUADRF_NCP:], ref]
+    corr = signal.oaconvolve(iq, ref[None, ::-1].conj(), axes=-1, mode="valid")
+    power = np.sum(np.abs(corr) ** 2, axis=0)
+    # Match the two preamble symbols and the first eight DMRS symbols.
+    # The unequal pilot spacings disambiguate the GOP boundary, and summing
+    # power lets pilots contribute even when their residual phases differ.
+    offsets = np.r_[0, 1, _PILOT_POS[:8]] * QUADRF_NSYM
+    size = len(power) - int(offsets[-1])
+    if size <= 0:
+        raise RuntimeError("Capture too short for QuadRF pilot timing")
+    metric = np.zeros(size, np.float32)
+    for offset in offsets:
+        metric += power[offset:offset + size]
+    return metric

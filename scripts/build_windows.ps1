@@ -39,6 +39,8 @@ $RuntimeModelDir = Join-Path $BuildRoot "models"
     --output $RuntimeModelDir
 if ($LASTEXITCODE -ne 0) { throw "Release runtime model download failed" }
 $RuntimeModels = Get-ChildItem -LiteralPath $RuntimeModelDir -File -Exclude 'quadrf-h3-250k.*'
+$SoapyDir = Join-Path $BuildRoot "soapy"
+& (Join-Path $RepoRoot 'scripts\build_soapy_windows.ps1') -Output $SoapyDir
 
 if (Test-Path -LiteralPath $DistRoot) {
     Remove-Item -LiteralPath $DistRoot -Recurse -Force
@@ -71,6 +73,9 @@ foreach ($Backend in @('rtlsdr', 'pluto', 'hackrf')) {
 }
 foreach ($Model in $RuntimeModels) {
     $Common += @("--add-data", "$($Model.FullName);models")
+}
+foreach ($Dll in @('SoapySDR.dll', 'remoteSupport.dll')) {
+    $Common += @("--add-binary", "$(Join-Path $SoapyDir $Dll);aetv/soapy")
 }
 
 & $Python -m PyInstaller @Common --windowed --name AETV `
@@ -134,6 +139,9 @@ foreach ($Folder in @('licenses', 'sources')) {
     Copy-Item -LiteralPath (Join-Path $SdrDir $Folder) -Destination (Join-Path $AppDir "drivers\$Folder") -Recurse
 }
 Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\quadrf_rx_cap.cpp") -Destination (Join-Path $AppDir "drivers\sources")
+foreach ($Notice in @('SoapySDR-LICENSE.txt', 'SoapyRemote-LICENSE.txt')) {
+    Copy-Item -LiteralPath (Join-Path $SoapyDir $Notice) -Destination (Join-Path $AppDir "drivers\licenses")
+}
 Copy-Item -LiteralPath (Join-Path $SdrDir 'dependencies.json') -Destination (Join-Path $AppDir 'drivers')
 
 # Test the actual frozen GUI and console entry points with no PATH-installed
@@ -153,7 +161,7 @@ try {
     }
     & (Join-Path $AppDir 'AETV-Benchmark.exe') --sdr-smoke --json (Join-Path $AppDir 'sdr-smoke.json')
     if ($LASTEXITCODE -ne 0) { throw 'Packaged SDR runtime check failed' }
-    & (Join-Path $AppDir 'AETV-Benchmark.exe') --quadrf-smoke --json (Join-Path $AppDir 'quadrf-smoke.json')
+    & (Join-Path $AppDir 'AETV-Benchmark.exe') --quadrf-smoke --soapy-smoke --json (Join-Path $AppDir 'quadrf-smoke.json')
     if ($LASTEXITCODE -ne 0) { throw 'Packaged QuadRF receive check failed' }
     $RigModels = & (Join-Path $AppDir '_internal\aetv\bin\rigctl.exe') -l
     if ($LASTEXITCODE -ne 0 -or -not ($RigModels -match 'Dummy')) {

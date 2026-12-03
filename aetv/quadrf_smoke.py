@@ -4,20 +4,13 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
-from scipy import fft, signal
+from scipy import signal
 
-from .quadrf_receive import acquire_capture, demodulate_quadrf_rx
+from .quadrf_receive import acquire_capture, demodulate_quadrf_rx, modulate_q250
 from .quadrf_sync import add_quadrf_beacons
 from .quadrf_waveform import (
-    QUADRF_ACTIVE_BINS,
     QUADRF_FS,
-    QUADRF_GOP_SAMPLES,
     QUADRF_LATENTS_PER_GOP,
-    QUADRF_NACTIVE,
-    QUADRF_NCP,
-    QUADRF_NFFT,
-    QUADRF_TOTAL_SYMS,
-    _LAYOUT,
 )
 
 
@@ -27,20 +20,7 @@ def quadrf_receive_smoke() -> dict:
     rng = np.random.default_rng(43)
     latents = rng.standard_normal((n_gops, QUADRF_LATENTS_PER_GOP), dtype=np.float32)
     latents /= np.sqrt(np.mean(latents**2, axis=-1, keepdims=True))
-    pairs = (latents[:, ::2] + 1j * latents[:, 1::2]) / np.sqrt(2)
-    spread = np.empty((n_gops, _LAYOUT["re_map"].size), dtype=np.complex64)
-    spread[:, _LAYOUT["re_map"]] = pairs[:, None, :] * _LAYOUT["re_sign"]
-
-    grid = np.zeros((n_gops, QUADRF_TOTAL_SYMS, QUADRF_NFFT), dtype=np.complex64)
-    grid[:, :2, QUADRF_ACTIVE_BINS] = _LAYOUT["zc"]
-    grid[:, _LAYOUT["pilot_pos"][:, None], QUADRF_ACTIVE_BINS] = _LAYOUT["zc"]
-    data = spread.reshape(n_gops, -1, QUADRF_NACTIVE)
-    grid[:, _LAYOUT["data_pos"][:, None], QUADRF_ACTIVE_BINS] = fft.fftshift(
-        fft.fft(data, axis=-1, norm="ortho"), axes=-1,
-    )
-    body = fft.ifft(grid, axis=-1, norm="ortho")
-    framed = np.concatenate([body[..., -QUADRF_NCP:], body], axis=-1).reshape(n_gops, -1)
-    framed = np.pad(framed, ((0, 0), (0, QUADRF_GOP_SAMPLES - framed.shape[1])))
+    framed = modulate_q250(latents)
     signal_iq = add_quadrf_beacons(framed, diversity=True, counter_offset=7).ravel()
     signal_iq = signal.resample_poly(np.pad(signal_iq, (6000, 4000)), 2, 1)
     rate = 2 * QUADRF_FS
@@ -61,4 +41,23 @@ def quadrf_receive_smoke() -> dict:
     correlation = min(float(np.corrcoef(expected, actual)[0, 1]) for expected, actual in zip(latents, recovered, strict=True))
     if verified != list(range(n_gops)) or not correlation > 0.97:
         raise RuntimeError(f"Q250 receive smoke failed: beacon GOPs {verified}, latent correlation {correlation:.4f}")
-    return {"verified_gops": len(verified), "latent_correlation": correlation, "mean_reliability": float(np.mean(reliability))}
+    from .q250_live import LiveQ250, make_burst
+
+    live_latents = np.concatenate((latents, latents))
+    baseband = signal.resample_poly(make_burst(live_latents, "N0CALL", 0.55), 2, 1)
+    live_results = {}
+    for channels in (1, 4):
+        receiver = LiveQ250(channels)
+        live_iq = baseband[None] * gains[:channels, None]
+        decoded = []
+        for start in range(0, live_iq.shape[-1], 8192):
+            decoded.extend(receiver.feed(live_iq[:, start:start + 8192]))
+        if [gop.counter for gop in decoded] != list(range(len(live_latents))) or any(
+            gop.callsign != "N0CALL" for gop in decoded
+        ):
+            raise RuntimeError(f"Live Q250 synchronization failed with {channels} receive channels")
+        live_results[str(channels)] = len(decoded)
+    return {
+        "verified_gops": len(verified), "latent_correlation": correlation,
+        "mean_reliability": float(np.mean(reliability)), "live_verified_gops": live_results,
+    }

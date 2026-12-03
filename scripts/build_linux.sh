@@ -44,6 +44,10 @@ fi
 runtime_models="$build_root/models"
 "$python_bin" "$repo_root/scripts/fetch_release_runtime.py" --output "$runtime_models"
 
+soapy_library="$(ldconfig -p | awk '/libSoapySDR\.so\.0\.8 / && !found {found=$NF} END {print found}')"
+soapy_remote="$(dpkg -L soapysdr0.8-module-remote | awk '/libremoteSupport\.so$/ {print; exit}')"
+test -f "$soapy_library" && test -f "$soapy_remote"
+
 rm -rf "$dist_root"
 mkdir -p "$dist_root"
 work_path="$build_root/pyinstaller"
@@ -58,6 +62,8 @@ common=(
   --add-binary "/usr/bin/rtl_sdr:aetv/bin/rtlsdr"
   --add-binary "$(ldconfig -p | awk '/libiio\.so\.0/ && !found {found=$NF} END {print found}'):."
   --add-binary "$hackrf_dir/libhackrf.so.0:."
+  --add-binary "$soapy_library:aetv/soapy"
+  --add-binary "$soapy_remote:aetv/soapy"
   --exclude-module torch
   --exclude-module torchvision
   --exclude-module aetv.models
@@ -103,6 +109,9 @@ cp "$repo_root/scripts/60-aetv-pluto.rules" "$app_dir/drivers/udev/"
 cp "$hackrf_dir/53-hackrf.rules" "$app_dir/drivers/udev/"
 mkdir -p "$app_dir/drivers/sources" "$app_dir/drivers/licenses"
 cp "$repo_root/scripts/quadrf_rx_cap.cpp" "$app_dir/drivers/sources/"
+for dependency in libsoapysdr0.8 soapysdr0.8-module-remote; do
+  cp "/usr/share/doc/$dependency/copyright" "$app_dir/drivers/licenses/$dependency-COPYRIGHT.txt"
+done
 cp "$hackrf_dir/hackrf-2026.01.3.zip" "$app_dir/drivers/sources/"
 cp "$hackrf_dir/libhackrf-BSD-header.h" "$hackrf_dir/HackRF-COPYING.txt" "$app_dir/drivers/licenses/"
 for dependency in libiio0 rtl-sdr librtlsdr0 libusb-1.0-0 libserialport0 libxml2; do
@@ -114,7 +123,7 @@ done
 (
   cd "$app_dir"
   PATH='' ./AETV-Benchmark --sdr-smoke --json sdr-smoke.json
-  PATH='' ./AETV-Benchmark --quadrf-smoke --json quadrf-smoke.json
+  PATH='' ./AETV-Benchmark --quadrf-smoke --soapy-smoke --json quadrf-smoke.json
   PATH='' QT_QPA_PLATFORM=offscreen ./AETV --sdr-smoke sdr-gui-smoke.json
   ./AETV-Benchmark --video-save-smoke "$build_root/saved-video-smoke.mp4"
   test -s "$build_root/saved-video-smoke.mp4"

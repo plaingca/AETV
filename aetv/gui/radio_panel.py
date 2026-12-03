@@ -38,6 +38,7 @@ class RadioPanel(QWidget):
         self.backend.addItem("Audio / CAT", "audio")
         self.backend.addItem("PlutoSDR", "pluto")
         self.backend.addItem("HackRF (experimental)", "hackrf")
+        self.backend.addItem("QuadRF", "quadrf")
         self.frequency = QDoubleSpinBox()
         self.frequency.setObjectName("rfFrequency")
         self.frequency.setRange(1.1, 6000)
@@ -112,6 +113,19 @@ class RadioPanel(QWidget):
                 [3]*5 + [4]*6 + [5], [0,1,2,3,5,0,1,2,3,4,5,0],
                 [1,1,1,2,1] + [1]*6 + [6]):
             grid.addWidget(widget, row, col, 1, span)
+        self.quadrf_tx_host, self.quadrf_rx_host = QLineEdit(), QLineEdit()
+        self.quadrf_tx_gain, self.quadrf_tx_gain_value = self._slider(0, 63, 1)
+        self.quadrf_rx_gain, self.quadrf_rx_gain_value = self._slider(0, 63, 1)
+        self.quadrf_controls = {}
+        for row, direction, host, gain, value in (
+            (6, "TX", self.quadrf_tx_host, self.quadrf_tx_gain, self.quadrf_tx_gain_value),
+            (7, "RX", self.quadrf_rx_host, self.quadrf_rx_gain, self.quadrf_rx_gain_value),
+        ):
+            host.setPlaceholderText("quadrf.local or IP:port")
+            controls = (QLabel(f"QuadRF {direction} address"), host, QLabel(f"{direction} gain"), gain, value)
+            for widget, column, span in zip(controls, (0, 1, 3, 4, 5), (1, 2, 1, 1, 1)):
+                grid.addWidget(widget, row, column, 1, span)
+            self.quadrf_controls[direction] = controls
         self.backend.currentIndexChanged.connect(self._visibility)
         self.sync(settings)
 
@@ -140,6 +154,10 @@ class RadioPanel(QWidget):
         self.backend.setCurrentIndex(max(0, self.backend.findData(settings.tx_backend)))
         self.backend.blockSignals(False)
         self.uri.setText(settings.pluto_uri)
+        self.quadrf_tx_host.setText(settings.quadrf_tx_host)
+        self.quadrf_rx_host.setText(settings.quadrf_rx_host)
+        self.quadrf_tx_gain.setValue(round(settings.quadrf_tx_gain))
+        self.quadrf_rx_gain.setValue(round(settings.quadrf_rx_gain))
         self.serial.setText(settings.rtl_serial)
         self.tx_gain.setValue(round(settings.pluto_tx_gain * 4))
         self.hackrf_serial.setText(settings.hackrf_serial)
@@ -165,8 +183,11 @@ class RadioPanel(QWidget):
         self._visibility()
 
     def _visibility(self):
-        direct_rx = self._rx_source in {"pluto", "rtlsdr", "hackrf"}
-        direct_tx = self.backend.currentData() in {"pluto", "hackrf"}
+        direct_rx = self._rx_source in {"pluto", "rtlsdr", "hackrf", "quadrf"}
+        direct_tx = self.backend.currentData() in {"pluto", "hackrf", "quadrf"}
+        for direction, selected in (("TX", self.backend.currentData()), ("RX", self._rx_source)):
+            for widget in self.quadrf_controls[direction]:
+                widget.setVisible(selected == "quadrf")
         hackrf_tx = self.backend.currentData() == "hackrf"
         hackrf_rx = self._rx_source == "hackrf"
         for widget in self.hackrf_widgets:
@@ -207,6 +228,10 @@ class RadioPanel(QWidget):
         values = dict(
             tx_backend=self.backend.currentData(),
             pluto_uri=self.uri.text().strip(),
+            quadrf_tx_host=self.quadrf_tx_host.text().strip(),
+            quadrf_rx_host=self.quadrf_rx_host.text().strip(),
+            quadrf_tx_gain=self.quadrf_tx_gain.value(),
+            quadrf_rx_gain=self.quadrf_rx_gain.value(),
             rtl_serial=self.serial.text().strip(),
             pluto_tx_gain=self.tx_gain.value() / 4,
             hackrf_serial=self.hackrf_serial.text().strip(),

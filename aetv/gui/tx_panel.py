@@ -249,6 +249,9 @@ class TransmitPanel(QWidget):
         if self.transmitting():
             return
         self._apply_panel_settings()
+        if getattr(self.station.settings, "mode", None) == "Q250":
+            self.status.setText("QRL? is available for HF modes")
+            return
         if self.emulating():
             self.status.setText("QRL? needs the Radio route")
             return
@@ -1094,7 +1097,7 @@ class TransmitPanel(QWidget):
             self.transmitting()
             and (self.cam_radio.isChecked() or self.screen_radio.isChecked())
             and not self.emulating()
-            and self.station.settings.tx_backend not in {"pluto", "hackrf"}
+            and self.station.settings.tx_backend not in {"pluto", "hackrf", "quadrf"}
         ):
             return
         self.preview.set_rgb(frames)

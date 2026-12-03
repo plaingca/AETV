@@ -1,0 +1,310 @@
+"""Live Q250 station modem and direct SDR I/O."""
+from __future__ import annotations
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import math
+import time
+
+import numpy as np
+from scipy import fft, signal
+from scipy.interpolate import CubicSpline
+
+from .beacon import MAX_FRAME_COUNTER
+from .quadrf_receive import _mix, _pilot_correct, combine_quadrf_channels, demodulate_quadrf_rx, modulate_q250
+from .quadrf_sync import (
+    QuadRFLockError, acquire_quadrf_timing, add_quadrf_beacons, decode_quadrf_beacons,
+    estimate_quadrf_inband_snr, quadrf_timing_metric,
+)
+from .quadrf_waveform import QUADRF_FS, QUADRF_GOP_SAMPLES
+from .sdr import open_pluto, stop_pluto_tx
+from .soapy_remote import QuadRF, RX, TX
+
+BASE_RATE = 2 * QUADRF_FS
+RADIO_RATE = 8 * QUADRF_FS
+QUADRF_RX_RATE = RADIO_RATE
+RADIO_IF = 350_000
+PILOT_HZ = 110_000
+_GOP = 2 * QUADRF_GOP_SAMPLES
+
+
+@dataclass
+class ReceivedGop:
+    iq: np.ndarray
+    callsign: str
+    counter: int
+    freq_offset: float
+    sync_metric: float
+    pilot_timing_ppm: float
+    snr_db: float
+    pilot_evm_pct: float = float("nan")
+
+
+def _gop(iq, first, step):
+    positions = first + np.arange(QUADRF_GOP_SAMPLES) * step / QUADRF_GOP_SAMPLES
+    lo = max(0, math.floor(positions[0]) - 2)
+    hi = min(iq.shape[-1], math.ceil(positions[-1]) + 3)
+    fitted = CubicSpline(np.arange(lo, hi), iq[:, lo:hi], axis=-1)(positions)
+    return combine_quadrf_channels(fitted.astype(np.complex64))
+
+
+class LiveQ250:
+    """Acquire three pilot-timed GOPs, corroborate counters, then track each GOP."""
+    def __init__(self, channels):
+        self.buffer = np.empty((channels, 0), np.complex64)
+        self.next = None
+        self.step = float(_GOP)
+        self.cfo = 0.
+        self.callsign = ""
+        self.counter = 0
+        self.misses = 0
+
+    def _search(self):
+        data = self.buffer
+        segment = data[:, -65536:]
+        power = np.sum(np.abs(fft.fft(segment * np.hanning(segment.shape[-1]), axis=-1))**2, axis=0)
+        freqs = fft.fftfreq(segment.shape[-1], 1 / BASE_RATE)
+        candidates = np.flatnonzero((np.abs(freqs - PILOT_HZ) <= 125_000) & (np.abs(freqs) >= 3500))
+        floor = max(1e-12, np.median(power[candidates]))
+        offsets = []
+        for peak in candidates[np.argsort(power[candidates])[::-1]]:
+            offset = float(freqs[peak] - PILOT_HZ)
+            if power[peak] < 15 * floor:
+                break
+            if all(abs(offset - prior) > 1400 for prior in offsets):
+                offsets.append(offset)
+            if len(offsets) == 2:
+                break
+        for offset in dict.fromkeys((*offsets, 0.)):
+            shifted = _mix(data, offset, BASE_RATE)
+            for adjusted in (_pilot_correct(shifted, BASE_RATE), shifted):
+                try:
+                    start, rate, timing, _ = acquire_quadrf_timing(adjusted[:, ::2], 3)
+                except QuadRFLockError:
+                    continue
+                start *= 2
+                step = _GOP * rate / QUADRF_FS
+                if start < -0.5 or start + 3 * step - 2 >= data.shape[-1]:
+                    continue
+                gops = np.stack([_gop(adjusted, start + index * step, step) for index in range(3)])
+                beacons = decode_quadrf_beacons(gops, diversity=True)
+                for first, second in zip(beacons, beacons[1:]):
+                    a, b = int(first["gop"]), int(second["gop"])
+                    count = (int(first["counter"]) - a) & MAX_FRAME_COUNTER
+                    call = str(first["callsign"])
+                    if call != second["callsign"] or int(second["counter"]) != ((count + b) & MAX_FRAME_COUNTER):
+                        continue
+                    self.next, self.step, self.cfo = start + 3 * step, step, offset
+                    self.callsign, self.counter, self.misses = call, (count + 3) & MAX_FRAME_COUNTER, 0
+                    return [self._result(gops[index], count + index, timing[index]) for index in range(3)]
+        return []
+
+    def _result(self, iq, counter, timing):
+        return ReceivedGop(
+            iq, self.callsign, counter & MAX_FRAME_COUNTER, self.cfo, float(timing),
+            1e6 * (self.step / _GOP - 1), estimate_quadrf_inband_snr(iq[None]),
+        )
+
+    def feed(self, samples):
+        self.buffer = np.concatenate((self.buffer, samples), axis=-1)
+        acquired = []
+        if self.next is None:
+            if self.buffer.shape[-1] < 4 * _GOP:
+                return acquired
+            acquired.extend(self._search())
+            if self.next is None:
+                self.buffer = self.buffer[:, -3 * _GOP:].copy()
+                return acquired
+        while self.next + self.step + 64 < self.buffer.shape[-1]:
+            lo = max(0, round(self.next) - 64)
+            hi = math.ceil(self.next + self.step + 64)
+            shifted = _mix(self.buffer[:, lo:hi], self.cfo, BASE_RATE)
+            center = round(self.next) - lo
+            candidate = None
+            for corrected in (_pilot_correct(shifted, BASE_RATE), shifted):
+                metric = quadrf_timing_metric(corrected[:, :32768:2])
+                window = metric[max(0, center // 2 - 24):center // 2 + 25]
+                start = 2 * (max(0, center // 2 - 24) + int(np.argmax(window)))
+                iq = _gop(corrected, start, self.step)
+                beacons = decode_quadrf_beacons(iq[None], diversity=True, counter_offset=self.counter)
+                if any(b["counter"] == self.counter and b["callsign"] == self.callsign for b in beacons):
+                    candidate = self._result(iq, self.counter, window.max() / max(1e-12, np.median(metric)))
+                    self.next += 0.4 * (lo + start - self.next)
+                    break
+            self.next += self.step
+            self.counter = (self.counter + 1) & MAX_FRAME_COUNTER
+            if candidate is None:
+                self.misses += 1
+                if self.misses >= 3:
+                    self.buffer = self.buffer[:, max(0, round(self.next) - 2 * _GOP):].copy()
+                    self.next = None
+                    return acquired
+            else:
+                acquired.append(candidate)
+                self.misses = 0
+        discarded = max(0, int(self.next) - 128)
+        self.buffer = self.buffer[:, discarded:].copy()
+        self.next -= discarded
+        return acquired
+
+
+class _Downconverter:
+    def __init__(self, channels, rate, offset):
+        self.factor = round(rate / BASE_RATE)
+        self.rate, self.offset = rate, offset
+        self.phase = 0.
+        self.taps = signal.firwin(97, 215000, fs=rate).astype(np.float32)
+        self.state = np.zeros((channels, len(self.taps) - 1), np.complex64)
+        self.index = 0
+
+    def __call__(self, block):
+        omega = -2 * np.pi * self.offset / self.rate
+        rotation = np.exp(1j * (self.phase + omega * np.arange(block.shape[-1]))).astype(np.complex64)
+        self.phase = (self.phase + omega * block.shape[-1]) % (2 * np.pi)
+        filtered, self.state = signal.lfilter(self.taps, [np.float32(1)], block * rotation, axis=-1, zi=self.state)
+        offset = (-self.index) % self.factor
+        self.index += block.shape[-1]
+        return filtered[:, offset::self.factor]
+
+
+@contextmanager
+def _pluto(settings, receive):
+    radio = open_pluto(settings.pluto_uri)
+    radio._ctx.set_timeout(2000)
+    with ExitStack() as cleanup:
+        attrs = ["sample_rate"]
+        if receive:
+            attrs = ["gain_control_mode_chan0", "rx_hardwaregain_chan0", "sample_rate", "rx_rf_bandwidth", "rx_lo"]
+        else:
+            power = radio._ctrl.find_channel("altvoltage1", True).attrs["powerdown"]
+            if power.value != "1":
+                raise RuntimeError("Pluto TX is already enabled")
+            attrs += ["tx_lo", "tx_rf_bandwidth", "tx_hardwaregain_chan0"]
+        for name in attrs:
+            cleanup.callback(setattr, radio, name, getattr(radio, name))
+        if receive:
+            cleanup.callback(radio.rx_destroy_buffer)
+        else:
+            cleanup.callback(stop_pluto_tx, radio)
+        radio.sample_rate = RADIO_RATE
+        tune = round(settings.sdr_frequency_mhz * 1e6 - RADIO_IF)
+        if receive:
+            radio.rx_lo = tune
+            radio.rx_rf_bandwidth = 1_200_000
+            radio.gain_control_mode_chan0 = "manual"
+            radio.rx_hardwaregain_chan0 = settings.pluto_rx_gain
+            radio.rx_buffer_size = 32768
+        else:
+            radio.tx_lo = tune
+            radio.tx_rf_bandwidth = 1_200_000
+            radio.tx_cyclic_buffer = False
+            radio.disable_dds()
+            radio.tx_hardwaregain_chan0 = settings.pluto_tx_gain
+        yield radio
+
+
+@contextmanager
+def receive_iq(settings, cancel):
+    if settings.rx_source == "pluto":
+        with _pluto(settings, True) as radio:
+            def blocks():
+                while not cancel.is_set():
+                    yield np.asarray(radio.rx(), np.complex64)[None] / 2048
+
+            yield blocks(), radio.sample_rate, settings.sdr_frequency_mhz * 1e6 - radio.rx_lo
+        return
+    frequency = round(settings.sdr_frequency_mhz * 1e6)
+    with QuadRF(settings.quadrf_rx_host) as radio:
+        with radio.configured(RX, frequency - RADIO_IF, QUADRF_RX_RATE, settings.quadrf_rx_gain) as rate:
+            offset = frequency - radio.get("Frequency", RX)
+            with radio.stream(RX, (0, 1, 2, 3)) as (handle, mtu):
+                yield radio.receive(handle, mtu, cancel), rate, offset
+
+
+def capture_q250(settings, cancel, receive_gop, preview, health):
+    channels = 4 if settings.rx_source == "quadrf" else 1
+    with receive_iq(settings, cancel) as (blocks, rate, offset):
+        if rate % BASE_RATE:
+            raise RuntimeError(f"Unexpected Q250 hardware rate {rate:g} S/s")
+        converter = _Downconverter(channels, rate, offset + settings.sdr_rx_correction_hz)
+        decoder = LiveQ250(channels)
+        batch, count = [], 0
+        for block in blocks:
+            if block is None:
+                health["source_discontinuities"] += 1
+                decoder = LiveQ250(channels)
+                converter = _Downconverter(channels, rate, offset + settings.sdr_rx_correction_hz)
+                batch, count = [], 0
+                continue
+            batch.append(block)
+            count += block.shape[-1]
+            if count < 8192:
+                continue
+            base = converter(np.concatenate(batch, axis=-1))
+            preview.write(base[0])
+            batch, count = [], 0
+            for gop in decoder.feed(base):
+                receive_gop(gop)
+
+
+def make_burst(latents, callsign, level):
+    pilot = np.exp(2j * np.pi * (PILOT_HZ / QUADRF_FS) * np.arange(QUADRF_GOP_SAMPLES))
+    gops = []
+    for index, latent in enumerate(latents):
+        iq = modulate_q250(latent)
+        iq = add_quadrf_beacons(iq, diversity=True, counter_offset=index, callsign=callsign)[0]
+        iq += np.asarray(0.35 * pilot, np.complex64)
+        gops.append(iq)
+    body = np.concatenate(gops)
+    peak = max(1e-8, float(np.max(np.abs(body))))
+    return np.pad(body * (level / peak), (QUADRF_FS // 16, QUADRF_FS // 4))
+
+
+def _radio_iq(iq, rate, offset):
+    up = signal.resample_poly(iq, round(rate / QUADRF_FS), 1)
+    return _mix(up, -offset, rate)
+
+
+def transmit_q250(iq, settings, cancel, progress):
+    if cancel.is_set():
+        return False
+    frequency = round(settings.sdr_frequency_mhz * 1e6)
+    if settings.tx_backend == "pluto":
+        with _pluto(settings, False) as radio:
+            samples = _radio_iq(iq, radio.sample_rate, frequency - radio.tx_lo)
+            size = 262144
+            samples = np.pad(samples, (0, (-len(samples)) % size))
+            if cancel.is_set():
+                return False
+            radio._ctrl.find_channel("altvoltage1", True).attrs["powerdown"].value = "0"
+            for offset in range(0, len(samples), size):
+                if cancel.is_set():
+                    return False
+                radio.tx(samples[offset:offset + size] * 16384)
+                progress((offset + size) / len(samples))
+            cancel.wait(size / radio.sample_rate)
+            return not cancel.is_set()
+    with QuadRF(settings.quadrf_tx_host) as radio:
+        if radio.setting(TX, "enable") != "false":
+            raise RuntimeError("QuadRF TX is already enabled")
+        with radio.configured(TX, frequency - RADIO_IF, RADIO_RATE, settings.quadrf_tx_gain) as rate:
+            samples = _radio_iq(iq, rate, frequency - radio.get("Frequency", TX))
+            iq8 = np.stack([samples.real, samples.imag], axis=-1)
+            iq8 = np.ascontiguousarray(np.rint(np.clip(iq8, -1, 1) * 100), dtype=np.int8)
+            if cancel.is_set():
+                return False
+            with radio.stream(TX, (0,)) as (handle, mtu), ExitStack() as disable:
+                disable.callback(radio.set_setting, TX, "enable", "false")
+                radio.set_setting(TX, "antennas", "1")
+                start = time.monotonic()
+                for offset in range(0, len(iq8), 32768):
+                    if cancel.is_set():
+                        return False
+                    if time.monotonic() - start > len(iq8) / rate + 5:
+                        raise TimeoutError("QuadRF TX exceeded its duration watchdog")
+                    to_send = iq8[offset:offset + 32768]
+                    sent = radio.write(handle, mtu, to_send, cancel)
+                    progress((offset + sent) / len(iq8))
+                    cancel.wait(max(0, start + (offset + sent) / rate - .10 - time.monotonic()))
+                cancel.wait(max(0, start + len(iq8) / rate - time.monotonic()) + .12)
+                return not cancel.is_set()
