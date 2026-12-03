@@ -154,6 +154,9 @@ cp -a "$app_dir" "$appimage_dir/usr/lib/AETV"
 cat > "$appimage_dir/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
+case "${1-}" in
+  quadrf-receive) exec "$HERE/usr/lib/AETV/AETV-Benchmark" "$@" ;;
+esac
 exec "$HERE/usr/lib/AETV/AETV" "$@"
 EOF
 chmod 755 "$appimage_dir/AppRun"
@@ -172,6 +175,7 @@ cp "$repo_root/aetv/assets/aetv-logo.png" "$appimage_dir/aetv.png"
 appimage="$dist_root/AETV-linux-x64-$runtime.AppImage"
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$appimage_tool" "$appimage_dir" "$appimage"
 chmod 755 "$appimage"
+APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" quadrf-receive --help
 
 archive="$dist_root/AETV-linux-x64-$runtime.tar.gz"
 tar -czf "$archive" -C "$dist_root" AETV

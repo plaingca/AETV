@@ -29,7 +29,8 @@ rate and capture health. The IQ file contains little-endian signed 16-bit
 ## Decode in the package
 
 From the extracted package directory, run the following command. On Windows,
-use `./AETV-Benchmark.exe`. With the Python distribution, use
+use `./AETV-Benchmark.exe`. When using an AppImage, pass `quadrf-receive` and
+its arguments directly to the AppImage. With the Python distribution, use
 `aetv quadrf-receive`.
 
 ```sh
