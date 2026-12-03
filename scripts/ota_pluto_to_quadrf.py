@@ -24,10 +24,6 @@ from pathlib import Path
 from typing import Any
 
 import cv2
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 from scipy import fft, ndimage, signal
 import torch
@@ -1495,6 +1491,11 @@ def save_iq_visual_plot(
     title_prefix: str = "5.800 GHz OTA",
 ) -> None:
     """Generate 6-panel visual I/Q figure: Waterfall, 4-Ch Envelope, Time I/Q, PSD, Constellation, Phases."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig, axes = plt.subplots(2, 3, figsize=(16, 9), dpi=150)
     best_ch = comb["best_ch_idx"]
@@ -1654,6 +1655,11 @@ def render_outputs(
     start_s: float,
     seconds: int,
 ) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
     out_dir.mkdir(parents=True, exist_ok=True)
     n_frames = len(src_u8)
 
