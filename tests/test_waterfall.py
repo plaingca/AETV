@@ -44,7 +44,9 @@ def test_q250_rf_waterfall_draws_both_offset_channel_edges():
     ring.lo_hz = ring.frequency_hz - RX_IF
     offsets = [-220000, 110000, 235000]
     t = np.arange(32768) / RX_RATE
-    ring.write(sum(0.15 * np.exp(2j * np.pi * (RX_IF + f) * t) for f in offsets))
+    tones = sum(0.15 * np.exp(2j * np.pi * (RX_IF + f) * t) for f in offsets)
+    # Two opposite-phase antenna inputs carry the signal. Lane zero is faded.
+    ring.write(np.stack((np.zeros_like(tones), tones, -tones, np.zeros_like(tones))))
     waterfall.set_ring(ring)
     waterfall.tick()
     image = waterfall._image

@@ -80,8 +80,9 @@ must support that frequency.
 With **Auto frequency correction** on, Q250 searches ±125 kHz around the
 selected RF center, verifies the callsign and counters, and tracks the pilot
 as the radios drift. The receive status shows the measured offset in kHz.
-The 500 kHz waterfall stays centered on the selected RF frequency, so you can
-see the signal shift when you swap radios. Turn automatic correction off to
+The 500 kHz waterfall averages spectral power from all four QuadRF inputs and
+stays centered on the selected RF frequency, so you can see the signal shift
+when you swap radios. Turn automatic correction off to
 center the search on a manual offset. I/Q capture runs
 independently of demodulation for both radios. Both receivers sample at 1.024 MS/s.
 QuadRF sends the four antenna channels in larger TCP records, and Pluto uses

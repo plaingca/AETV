@@ -521,7 +521,7 @@ def capture_q250(settings, cancel, receive_gop, preview, health):
                 continue
             health["captured_iq_samples"] += block.shape[-1]
             base = converter(block)
-            preview.write(block[0])
+            preview.write(block)
             for gop in decoder.feed(base):
                 gop.freq_offset += center
                 health["carrier_offset_hz"] = gop.freq_offset

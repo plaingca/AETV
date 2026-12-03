@@ -167,12 +167,12 @@ class IQPreview:
 
     def write(self, values):
         with self._lock:
-            self._values = np.asarray(values[-65536:], np.complex64).copy()
+            self._values = np.asarray(values, np.complex64)[..., -65536:].copy()
             self.sequence += 1
 
     def tail(self, n):
         with self._lock:
-            return self._values[-n:].copy()
+            return self._values[..., -n:].copy()
 
 
 class SDRCapture:
