@@ -169,6 +169,11 @@ class StationSettings:
                 problems.append("AC16 A/V requires a 20 kHz receive path: use SDR or a 48 kHz soundcard")
             if radio_tx and self.tx_backend == "audio" and self.cat_backend == "flex" and self.flex_native_audio:
                 problems.append("AC16 A/V exceeds native Flex audio bandwidth; use SDR or a 48 kHz soundcard")
+        if self.mode == "Q250":
+            if radio_tx and self.tx_backend == "audio":
+                problems.append("Q250 requires an IQ SDR transmit backend (Pluto or HackRF), not soundcard audio")
+            if receive and self.rx_source in {"soundcard", "flex", "kiwi"}:
+                problems.append("Q250 requires an IQ SDR receive path (Pluto, HackRF, or RTL-SDR)")
         if self.prop_antenna_pattern not in {"unknown", "dipole", "directional"}:
             problems.append(f"unknown propagation antenna pattern {self.prop_antenna_pattern!r}")
         if radio_tx and self.tx_backend == "audio" and self.cat_backend == "flex" and not self.flex_host:

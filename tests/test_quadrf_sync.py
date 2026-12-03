@@ -1,0 +1,193 @@
+"""Regression tests for the experimental V8 beacon transport on QuadRF."""
+
+import numpy as np
+import pytest
+import torch
+
+from aetv.beacon import encode_superframe
+from aetv.quadrf_phy import (
+    QUADRF_ACTIVE_BINS,
+    QUADRF_FS,
+    QUADRF_GOP_SAMPLES,
+    QUADRF_LATENTS_PER_GOP,
+    QUADRF_NCP,
+    QUADRF_NSYM,
+    QUADRF_TOTAL_SYMS,
+    modulate_quadrf_gop,
+)
+from aetv.quadrf_sync import (
+    QUADRF_ACQUISITION_WORD,
+    QuadRFLockError,
+    acquire_quadrf_bookends,
+    acquire_quadrf_timing,
+    add_quadrf_beacons,
+    decode_quadrf_beacons,
+    estimate_quadrf_inband_snr,
+    _match_quadrf_beacon_codebook,
+)
+
+
+def test_quadrf_beacon_preserves_payload_and_recovers_gop_counters():
+    generator = torch.Generator().manual_seed(19)
+    gops = modulate_quadrf_gop(
+        torch.randn((4, QUADRF_LATENTS_PER_GOP), generator=generator),
+        waveform_mode="dfts_ofdm",
+    ).numpy()
+    beacon = add_quadrf_beacons(gops)
+
+    def payload(gops):
+        symbols = gops[:, :QUADRF_TOTAL_SYMS * QUADRF_NSYM].reshape(4, QUADRF_TOTAL_SYMS, QUADRF_NSYM)
+        return np.fft.fft(symbols[:, :, QUADRF_NCP:], axis=-1)[:, :, QUADRF_ACTIVE_BINS]
+
+    np.testing.assert_allclose(payload(beacon), payload(gops), atol=3e-6)
+    assert decode_quadrf_beacons(beacon) == [
+        {"gop": i, "counter": i, "callsign": "QRF"} for i in range(4)
+    ]
+    assert decode_quadrf_beacons(gops) == []
+
+
+def test_quadrf_timing_checks_pilot_train_and_sample_clock():
+    generator = torch.Generator().manual_seed(37)
+    gops = modulate_quadrf_gop(
+        torch.randn((5, QUADRF_LATENTS_PER_GOP), generator=generator),
+        waveform_mode="dfts_ofdm",
+    ).numpy()
+    start_offset = 4013
+    period = QUADRF_GOP_SAMPLES + 3
+    burst = np.pad(np.pad(gops, ((0, 0), (0, 3))).ravel(), (start_offset, 3022))
+    noise = np.random.default_rng(22).standard_normal((4, len(burst), 2), dtype=np.float32)
+    noise_iq = (noise[..., 0] + 1j * noise[..., 1]) / np.sqrt(2)
+    start, fs, _, _ = acquire_quadrf_timing(burst[None, :] + noise_iq, len(gops))
+    assert start == pytest.approx(start_offset, abs=1)
+    assert fs == pytest.approx(QUADRF_FS * period / QUADRF_GOP_SAMPLES, abs=1)
+    with pytest.raises(QuadRFLockError):
+        acquire_quadrf_timing(noise_iq, len(gops))
+
+
+def test_quadrf_occupied_snr_estimate_under_awgn():
+    generator = torch.Generator().manual_seed(85)
+    gops = modulate_quadrf_gop(
+        torch.randn((12, QUADRF_LATENTS_PER_GOP), generator=generator),
+        waveform_mode="dfts_ofdm",
+    ).numpy()
+    preamble = gops[:, QUADRF_NCP:QUADRF_NSYM]
+    pilot_power = np.mean(np.abs(np.fft.fft(preamble, axis=-1)[:, QUADRF_ACTIVE_BINS]) ** 2)
+    noise_power = pilot_power / ((QUADRF_NSYM - QUADRF_NCP) * 10 ** (-6 / 10))
+    noise = np.random.default_rng(67).standard_normal((*gops.shape, 2), dtype=np.float32)
+    noisy = gops + (noise[..., 0] + 1j * noise[..., 1]) * np.sqrt(noise_power / 2)
+    assert estimate_quadrf_inband_snr(noisy) == pytest.approx(-6, abs=0.7)
+
+
+def test_quadrf_diverse_beacon_recovers_when_dc_is_erased():
+    generator = torch.Generator().manual_seed(19)
+    gops = modulate_quadrf_gop(
+        torch.randn((4, QUADRF_LATENTS_PER_GOP), generator=generator),
+        waveform_mode="dfts_ofdm",
+    ).numpy()
+    beacon = add_quadrf_beacons(gops, diversity=True)
+    waveform_len = QUADRF_TOTAL_SYMS * QUADRF_NSYM
+    original = gops[:, :waveform_len].reshape(4, QUADRF_TOTAL_SYMS, QUADRF_NSYM)
+    symbols = beacon[:, :waveform_len].reshape(original.shape)
+    occupied = QUADRF_ACTIVE_BINS
+    original_grid = np.fft.fft(original[:, :, QUADRF_NCP:], axis=-1)
+    augmented_grid = np.fft.fft(symbols[:, :, QUADRF_NCP:], axis=-1)
+    np.testing.assert_allclose(augmented_grid[..., occupied], original_grid[..., occupied], atol=5e-6)
+    symbols -= symbols[:, :, QUADRF_NCP:].mean(axis=-1, keepdims=True)
+    assert decode_quadrf_beacons(beacon) == []
+    assert [b["counter"] for b in decode_quadrf_beacons(beacon, diversity=True)] == [0, 1, 2, 3]
+
+
+def test_quadrf_coded_bookends_recover_timing_in_negative_snr():
+    word = QUADRF_ACQUISITION_WORD
+    gap = 3 * QUADRF_GOP_SAMPLES + len(word)
+    first, last = 912, 912 + gap - 9
+    signal = np.zeros(last + len(word) + 927, dtype=np.complex64)
+    signal[first:first + len(word)] = word
+    signal[last:last + len(word)] = word
+    rng = np.random.default_rng(42)
+    noise = (rng.normal(size=signal.size) + 1j * rng.normal(size=signal.size)).astype(np.complex64)
+    start, fs, _, _ = acquire_quadrf_bookends((signal + 2.8 * noise)[None, :], 3)
+    assert start == pytest.approx(first + len(word), abs=1)
+    assert fs == pytest.approx(QUADRF_FS * (last - first) / gap, abs=1)
+    with pytest.raises(QuadRFLockError):
+        acquire_quadrf_bookends(noise[None, :], 3)
+
+
+def test_quadrf_codebook_checks_independent_counter_positions():
+    frames = np.stack([encode_superframe(i, "QRF", 15) for i in range(4)])
+    rng = np.random.default_rng(29)
+    soft = frames + rng.normal(size=frames.shape)
+    found = _match_quadrf_beacon_codebook(soft, [])
+    assert [r["counter"] for r in found] == [0, 1, 2, 3]
+    assert _match_quadrf_beacon_codebook(soft[::-1], []) == []
+    assert _match_quadrf_beacon_codebook(rng.normal(size=frames.shape), []) == []
+
+
+def test_quadrf_balanced_bookends_reject_an_unpaired_strong_word():
+    word = QUADRF_ACQUISITION_WORD
+    n_gops = 3
+    gap = n_gops * QUADRF_GOP_SAMPLES + len(word)
+    start = 21_000
+    iq = np.zeros((4, start + gap + len(word) + 10_000), dtype=np.complex64)
+    iq[:, start:start + len(word)] = word
+    iq[:, start + gap:start + gap + len(word)] = word
+    iq[:, 1350:1350 + len(word)] = 8 * word
+    rng = np.random.default_rng(611)
+    iq += 1.2 * (rng.standard_normal(iq.shape) + 1j * rng.standard_normal(iq.shape))
+    found, rate, scores, _ = acquire_quadrf_bookends(iq, n_gops, balanced=True)
+    assert found == pytest.approx(start + len(word), abs=1)
+    assert rate == pytest.approx(QUADRF_FS, abs=1)
+    assert min(scores) >= 2
+
+
+def test_quadrf_fine_carrier_uses_guard_without_reestimating_gop_cfo():
+    from scripts.ota_pluto_to_quadrf import TRACKING_PILOT_HZ, refine_quadrf_carrier
+
+    generator = torch.Generator().manual_seed(37)
+    ref = modulate_quadrf_gop(
+        torch.randn((2, QUADRF_LATENTS_PER_GOP), generator=generator),
+        waveform_mode="dfts_ofdm",
+    ).numpy()
+    start = QUADRF_FS // 8
+    tx = np.pad(add_quadrf_beacons(ref, diversity=True).ravel(), (start, start))
+    t = np.arange(tx.size) / QUADRF_FS
+    pilot_end = start + ref.size + QUADRF_FS // 16
+    pilot_start = start - QUADRF_FS // 16
+    tx[pilot_start:pilot_end] += .5 * np.exp(2j * np.pi * TRACKING_PILOT_HZ * t[pilot_start:pilot_end])
+    cfo = -2381.0
+    phase = 2 * np.pi * cfo * t + .62 * np.sin(2 * np.pi * 521 * t) + .34 * np.sin(2 * np.pi * 1173 * t)
+    spatial = np.exp(1j * np.array([0., .71, 1.89, -2.3])).astype(np.complex64) / 2
+    received = spatial[:, None] * (tx * np.exp(1j * phase)).astype(np.complex64)
+    rng = np.random.default_rng(25)
+    received += .35 * (rng.standard_normal(received.shape) + 1j * rng.standard_normal(received.shape))
+
+    info = {
+        "fs_in_nom": QUADRF_FS, "fs_in_emp": QUADRF_FS, "t_gop0_in": start,
+        "f_cfo_init_hz": cfo + 43.0,
+    }
+    meta, combined = refine_quadrf_carrier(received, info, len(ref), torch.device("cpu"))
+    assert meta["guard_peak_hz"] == pytest.approx(TRACKING_PILOT_HZ + cfo, abs=12)
+    assert meta["mean_cfo_hz"] == pytest.approx(cfo, abs=2)
+    assert all(row["cfo_hz"] == 0 for row in combined["per_gop"])
+    assert [b["counter"] for b in decode_quadrf_beacons(combined["iq_4ch_comb"], diversity=True)] == [0, 1]
+
+
+def test_quadrf_clock_bounded_chirps_need_both_markers():
+    from scripts.ota_pluto_to_quadrf import _detect_sync_once, build_sync_marker
+
+    marker = build_sync_marker()
+    gap = round(1.5 * QUADRF_FS)
+    start = 86_400
+    end = start + gap - 19
+    decoy = 2300
+    capture = np.zeros((4, end + len(marker) + 8000), dtype=np.complex64)
+    capture[:, start:start + len(marker)] = marker
+    capture[:, end:end + len(marker)] = marker
+    capture[:, decoy:decoy + len(marker)] = 6 * marker
+    rng = np.random.default_rng(711)
+    capture += 1.1 * (rng.standard_normal(capture.shape) + 1j * rng.standard_normal(capture.shape))
+
+    sync = _detect_sync_once(capture, QUADRF_FS, 1.5, torch.device("cpu"), 0., clock_limit_ppm=250.)
+    assert sync["t_start_nom"] == pytest.approx(start, abs=2)
+    assert sync["t_end_nom"] == pytest.approx(end, abs=2)
+    assert sync["clock_ppm"] == pytest.approx(-19 / gap * 1e6, abs=7)

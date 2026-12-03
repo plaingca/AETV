@@ -25,6 +25,7 @@ MODE_DEFAULT_CHECKPOINTS = {
     "V7": Path("models") / "v8-flex8k-ota-rxfix.pt",
     "V9": Path("models") / "v9-wide4k.pt",
     "AC16": Path("models") / "ac16-best-inference.pt",
+    "Q250": Path("models") / "quadrf-h3-250k-fp8.pt",
 }
 DEFAULT_MODE = "V8"
 HF_MODEL_REPO = "AETV/AETV"
@@ -32,6 +33,7 @@ HF_MODE_REVISIONS = {
     "AC16": "6f3a4cd4df1e8b261141da75988f3df2750666db",
     "V8": "526c439230c367d024f11e039785e303843a024a",
     "V9": "526c439230c367d024f11e039785e303843a024a",
+    "Q250": "24f14c11a5917eb2bb72600220bdb81ed72f92da",
 }
 HF_MODEL_REVISION = "7ed90b4a902937248c4408d9e02c29b876b07a75"
 RELEASE_CHECKPOINTS = {
@@ -55,6 +57,11 @@ RELEASE_CHECKPOINTS = {
         "bytes": 215987409,
         "sha256": "15ada7b19f24a6e475dd7d0cab3c130903a45e41c4287e2817674b9e3bb4a51b",
     },
+    "Q250": {
+        "filename": "quadrf-h3-250k-fp8.pt",
+        "bytes": 2874465262,
+        "sha256": "64eef910d7c987db8fb8bd0b8697b95ab542ec8a7a85e0ba1a35b8448139312c",
+    },
 }
 RELEASE_RUNTIME_FILES = {
     "AC16": {
@@ -69,6 +76,24 @@ RELEASE_RUNTIME_FILES = {
         "ac16-v4.decoder.onnx": {
             "bytes": 60018433,
             "sha256": "91ea48e2508f8318caa7a620151e820fe50c562d8e430b741d0d4012687adbea",
+        },
+    },
+    "Q250": {
+        "quadrf-h3-250k.runtime.json": {
+            "bytes": 404,
+            "sha256": "7cc9f16411ffe7cd88622fb3f8f44f404dfe74c6e06f590fa2cc3763bf3b9a47",
+        },
+        "quadrf-h3-250k.encoder.onnx": {
+            "bytes": 366700524,
+            "sha256": "ecb948fffabbb13848fd8cf7234ee31d825b5aaba91ee09fe3a1564e7a751903",
+        },
+        "quadrf-h3-250k.decoder.onnx": {
+            "bytes": 2555922,
+            "sha256": "8c1eea696a21579a30dc7a4c2a8bcb636289aea415fc4ead7bd621cfc008c548",
+        },
+        "quadrf-h3-250k.decoder.onnx.data": {
+            "bytes": 5237165008,
+            "sha256": "3fe1df097c1fd1df01d1db8e28ffae2051a92c2cdc40796647e415fcda318d20",
         },
     },
     "V7": {
@@ -535,8 +560,11 @@ class AETVCodec:
                 "the 'gui' extra or onnxruntime"
             ) from exc
         metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if metadata.get("format") != "aetv-onnx-v1":
+        fmt = metadata.get("format")
+        if fmt not in ("aetv-onnx-v1", "aetv-onnx-v2-recurrent"):
             raise ValueError(f"unsupported AETV runtime format in {manifest_path}")
+        self._onnx_recurrent = fmt == "aetv-onnx-v2-recurrent"
+        self._onnx_dtype = np.float16 if metadata.get("dtype") == "fp16" else np.float32
         mode_name = metadata.get("mode")
         if mode_name not in AETV_MODES:
             raise ValueError(f"unknown AETV mode {mode_name!r}")
@@ -561,6 +589,13 @@ class AETVCodec:
         available = ort.get_available_providers()
         use_cuda = requested not in {"cpu", "cpu:0", "dml"} and "CUDAExecutionProvider" in available
         use_dml = not use_cuda and requested not in {"cpu", "cpu:0"} and "DmlExecutionProvider" in available
+        trt_env = os.environ.get("AETV_ORT_TENSORRT", "").strip().lower()
+        want_trt = (
+            use_cuda
+            and "TensorrtExecutionProvider" in available
+            and trt_env not in {"0", "false", "no", "off"}
+            and (mode_name == "Q250" or trt_env in {"1", "true", "yes", "on"})
+        )
         providers = (
             ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_cuda else
             ["DmlExecutionProvider", "CPUExecutionProvider"]
@@ -573,6 +608,7 @@ class AETVCodec:
             options.intra_op_num_threads = max(1, int(configured_threads))
         self.runtime_validation = None
         self.runtime_notice = ""
+        use_trt = False
         if use_dml and mode_name == "AC16":
             from .runtime_validation import qualified_directml_sessions
             sessions, self.runtime_validation = qualified_directml_sessions(
@@ -591,12 +627,58 @@ class AETVCodec:
             else:
                 self.runtime_notice = f"DirectML AC16 color accuracy check passed ({profile} GPU settings)."
         else:
-            self._encoder_session = ort.InferenceSession(
-                str(encoder_path), sess_options=options, providers=providers
-            )
-            self._decoder_session = ort.InferenceSession(
-                str(decoder_path), sess_options=options, providers=providers
-            )
+            if want_trt:
+                trt_cache_root = Path(
+                    os.environ.get("AETV_TRT_CACHE_DIR") or (manifest_path.parent / "trt_cache")
+                ).expanduser()
+                enc_cache = trt_cache_root / "enc"
+                dec_cache = trt_cache_root / "dec"
+                enc_cache.mkdir(parents=True, exist_ok=True)
+                dec_cache.mkdir(parents=True, exist_ok=True)
+                trt_base = {
+                    "device_id": 0,
+                    "trt_fp16_enable": self._onnx_dtype == np.float16,
+                    "trt_engine_cache_enable": True,
+                    "trt_timing_cache_enable": True,
+                    "trt_builder_optimization_level": 3,
+                }
+                enc_providers = [
+                    ("TensorrtExecutionProvider", {**trt_base, "trt_engine_cache_path": str(enc_cache), "trt_timing_cache_path": str(enc_cache)}),
+                    ("CUDAExecutionProvider", {"device_id": 0}),
+                    "CPUExecutionProvider",
+                ]
+                dec_providers = [
+                    ("TensorrtExecutionProvider", {**trt_base, "trt_engine_cache_path": str(dec_cache), "trt_timing_cache_path": str(dec_cache)}),
+                    ("CUDAExecutionProvider", {"device_id": 0}),
+                    "CPUExecutionProvider",
+                ]
+                self._encoder_session = ort.InferenceSession(
+                    str(encoder_path), sess_options=options, providers=enc_providers
+                )
+                self._decoder_session = ort.InferenceSession(
+                    str(decoder_path), sess_options=options, providers=dec_providers
+                )
+                use_trt = all(
+                    "TensorrtExecutionProvider" in s.get_providers()
+                    for s in (self._encoder_session, self._decoder_session)
+                )
+                if not use_trt and any(
+                    "CUDAExecutionProvider" not in s.get_providers()
+                    for s in (self._encoder_session, self._decoder_session)
+                ):
+                    self._encoder_session = ort.InferenceSession(
+                        str(encoder_path), sess_options=options, providers=providers
+                    )
+                    self._decoder_session = ort.InferenceSession(
+                        str(decoder_path), sess_options=options, providers=providers
+                    )
+            else:
+                self._encoder_session = ort.InferenceSession(
+                    str(encoder_path), sess_options=options, providers=providers
+                )
+                self._decoder_session = ort.InferenceSession(
+                    str(decoder_path), sess_options=options, providers=providers
+                )
         if use_cuda and any("CUDAExecutionProvider" not in session.get_providers()
                             for session in (self._encoder_session, self._decoder_session)):
             if requested != "auto":
@@ -604,13 +686,20 @@ class AETVCodec:
             use_cuda = False
         self.backend = "onnxruntime"
         self.backend_version = ort.__version__
-        self.device = RuntimeDevice("cuda" if use_cuda else "dml" if use_dml else "cpu", "CUDA" if use_cuda else "DirectML" if use_dml else "CPU")
+        self.device = RuntimeDevice(
+            "cuda" if use_cuda else "dml" if use_dml else "cpu",
+            "TensorRT" if use_trt else "CUDA" if use_cuda else "DirectML" if use_dml else "CPU",
+        )
         self.cpu_threads = options.intra_op_num_threads or None
         self.checkpoint_path = manifest_path
         self.mode = AETV_MODES[mode_name]
         self.step = metadata.get("step")
         self.args = metadata
         self.model = None
+        self.ac16 = False
+        self.quadrf_h3 = metadata.get("architecture") == "quadrf-h3-250k-16fps-jscc"
+        self._tx_state = None
+        self._rx_state = None
         if use_cuda:
             # CUDA's first inference includes kernel selection and allocation.
             # Pay that cost in the model-loading worker before live capture,
@@ -618,6 +707,7 @@ class AETVCodec:
             frames = np.zeros((self.mode.gop_frames, self.mode.height, self.mode.width, 3), np.uint8)
             latent = self.encode_gop(frames)
             self.decode_gop(latent, np.ones_like(latent))
+            self.reset_state()
 
     def _init_torch(
         self,
@@ -654,14 +744,61 @@ class AETVCodec:
         )
         payload = torch.load(self.checkpoint_path, map_location="cpu", weights_only=False)
         args = payload.get("args", {}) or {}
-        mode_name = mode or payload.get("mode") or args.get("mode") or DEFAULT_MODE
+        arch = str(payload.get("architecture", ""))
+        self.quadrf_h3 = arch == "quadrf-h3-250k-16fps-jscc"
+        mode_name = mode or payload.get("mode") or args.get("mode") or ("Q250" if self.quadrf_h3 else DEFAULT_MODE)
         if mode_name not in AETV_MODES:
             raise ValueError(f"unknown AETV mode {mode_name!r}")
         self.mode: AETVModeSpec = AETV_MODES[mode_name]
         self.step = payload.get("step")
         self.args = args
-        self.ac16 = payload.get("architecture") == "ac16-asymmetric-context-v4"
-        self.inference_amp = self.ac16 and self.device.type == "cuda"
+        self.ac16 = arch == "ac16-asymmetric-context-v4"
+        self._onnx_recurrent = False
+        self._onnx_dtype = np.float32
+        self._tx_state = None
+        self._rx_state = None
+        self.inference_amp = (self.ac16 or self.quadrf_h3) and self.device.type == "cuda"
+        if self.quadrf_h3:
+            if mode not in (None, "Q250"):
+                raise ValueError("QuadRF H3 checkpoint conflicts with requested mode")
+            from .quadrf_h3_jscc import QuadRFH3Codec
+            self.mode = AETV_MODES["Q250"]
+            if payload.get("format") == "aetv-quadrf-h3-inference-v1":
+                self.model = QuadRFH3Codec.load_inference_checkpoint(
+                    self.checkpoint_path,
+                    device=self.device,
+                    compile_model=self.device.type == "cuda",
+                    warmup=self.device.type == "cuda",
+                )
+            else:
+                cfg = dict(payload.get("model_config") or {})
+                self.model = QuadRFH3Codec(
+                    enc_lora_rank=int(cfg.get("enc_lora_rank", 32)),
+                    dec_lora_rank=int(cfg.get("dec_lora_rank", 16)),
+                    tx_dim=int(cfg.get("tx_dim", 256)),
+                    tx_depth=int(cfg.get("tx_depth", 4)),
+                    rx_dim=int(cfg.get("rx_dim", 384)),
+                    rx_depth=int(cfg.get("rx_depth", 8)),
+                    refiner_channels=int(cfg.get("refiner_channels", 48)),
+                    rope_ref=tuple(cfg.get("rope_ref", (9, 24, 24))),
+                    height=int(cfg.get("height", 288)),
+                    width=int(cfg.get("width", 512)),
+                    aux_channels=int(cfg.get("aux_channels", 9)),
+                    global_values=int(cfg.get("global_values", 48)),
+                    spatial_power_alloc=bool(cfg.get("spatial_power_alloc", True)),
+                    waveform_mode=str(cfg.get("waveform_mode", "dfts_ofdm")),
+                ).to_device_preserving_bf16_base(self.device)
+                state = payload.get("model_state_dict") or payload.get("model")
+                if state is None:
+                    raise KeyError(f"{self.checkpoint_path} has no model_state_dict")
+                if bool(payload.get("adapter_only", True)):
+                    self.model.load_adapter_state_dict(state)
+                else:
+                    self.model.load_state_dict(state, strict=True)
+                self.model.eval()
+                if self.device.type == "cuda":
+                    self.model.optimize_for_inference(quantize="auto", compile_model=True, warmup=True)
+            return
         if self.ac16:
             if mode not in (None, "AC16"):
                 raise ValueError("AC16 checkpoint conflicts with requested mode")
@@ -684,10 +821,28 @@ class AETVCodec:
         self.model.load_state_dict(state, strict=True)
         self.model.eval()
 
+    def reset_state(self) -> None:
+        """Clear cross-GOP recurrent state on stream start or discontinuity."""
+        self._tx_state = None
+        self._rx_state = None
+
     def encode_gop(self, frames: np.ndarray) -> np.ndarray:
         """Encode (T, H, W, 3) uint8 or float frames to a GOP latent vector."""
         if self.backend == "onnxruntime":
-            video = _to_nchw_numpy(frames, self.mode)
+            video = _to_nchw_numpy(frames, self.mode).astype(self._onnx_dtype, copy=False)
+            if self._onnx_recurrent:
+                if self._tx_state is None:
+                    prev_frame = np.zeros((1, 3, 1, self.mode.height, self.mode.width), dtype=self._onnx_dtype)
+                    has_state = np.zeros((1, 1), dtype=self._onnx_dtype)
+                else:
+                    prev_frame = self._tx_state
+                    has_state = np.ones((1, 1), dtype=self._onnx_dtype)
+                latents, next_prev = self._encoder_session.run(
+                    None,
+                    {"frames": video, "prev_frame": prev_frame, "has_state": has_state},
+                )
+                self._tx_state = next_prev
+                return np.asarray(latents[0], dtype=np.float32)
             return self._encoder_session.run(None, {"frames": video})[0][0]
         import torch
 
@@ -695,7 +850,12 @@ class AETVCodec:
         # This is the hot live path; the station model is never mutated.
         # inference_mode also removes autograd's view/version bookkeeping.
         with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.inference_amp):
-            latents = self.model.encode_gop(video) if self.ac16 else self.model.encoder(video)
+            if self.quadrf_h3:
+                latents, self._tx_state = self.model.encode_gop(video, tx_state=self._tx_state)
+            elif self.ac16:
+                latents = self.model.encode_gop(video)
+            else:
+                latents = self.model.encoder(video)
         return latents.squeeze(0).float().cpu().numpy()
 
     def decode_gop(
@@ -705,8 +865,34 @@ class AETVCodec:
     ) -> np.ndarray:
         """Decode one GOP latent vector to (T, H, W, 3) uint8 frames."""
         if self.backend == "onnxruntime":
-            z = np.asarray(latents, dtype=np.float32)[None]
-            w = np.ones_like(z) if weights is None else np.asarray(weights, dtype=np.float32)[None]
+            z = np.asarray(latents, dtype=self._onnx_dtype)[None]
+            w = np.ones_like(z) if weights is None else np.asarray(weights, dtype=self._onnx_dtype)[None]
+            if self._onnx_recurrent:
+                lat_h = (self.mode.height + 15) // 16
+                lat_w = self.mode.width // 16
+                if self._rx_state is None:
+                    prev_z0 = np.zeros((1, 24, lat_h, lat_w), dtype=self._onnx_dtype)
+                    prev_z1 = np.zeros((1, 24, lat_h, lat_w), dtype=self._onnx_dtype)
+                    prev_rgb = np.zeros((1, 3, 1, self.mode.height, self.mode.width), dtype=self._onnx_dtype)
+                    prev_conf = np.zeros((1, 1), dtype=self._onnx_dtype)
+                    has_state = np.zeros((1, 1), dtype=self._onnx_dtype)
+                else:
+                    prev_z0, prev_z1, prev_rgb, prev_conf = self._rx_state
+                    has_state = np.ones((1, 1), dtype=self._onnx_dtype)
+                recon, nz0, nz1, nrgb, nconf = self._decoder_session.run(
+                    None,
+                    {
+                        "latents": np.ascontiguousarray(z),
+                        "weights": np.ascontiguousarray(w),
+                        "prev_z0": prev_z0,
+                        "prev_z1": prev_z1,
+                        "prev_rgb": prev_rgb,
+                        "prev_conf": prev_conf,
+                        "has_state": has_state,
+                    },
+                )
+                self._rx_state = (nz0, nz1, nrgb, nconf)
+                return _to_uint8_numpy(np.asarray(recon[0], dtype=np.float32))
             recon = self._decoder_session.run(
                 None, {"latents": np.ascontiguousarray(z), "weights": np.ascontiguousarray(w)}
             )[0][0]
@@ -719,7 +905,10 @@ class AETVCodec:
         else:
             w = torch.from_numpy(np.asarray(weights, dtype=np.float32))[None].to(self.device)
         with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.inference_amp):
-            if self.ac16:
+            if self.quadrf_h3:
+                dt = torch.bfloat16 if self.inference_amp else torch.float32
+                recon, self._rx_state, _, _ = self.model.decode_gop(z.to(dt), w.to(dt), rx_state=self._rx_state)
+            elif self.ac16:
                 recon, _ = self.model.decode_gop(z, w)
             else:
                 recon = self.model.decoder(z, w, output_shape=(self.mode.gop_frames, self.mode.height, self.mode.width))
@@ -767,7 +956,7 @@ def _to_nchw(frames: np.ndarray, mode: AETVModeSpec):
 
 
 def _to_uint8(clip: Any) -> np.ndarray:
-    array = clip.detach().cpu().clamp(0.0, 1.0).permute(1, 2, 3, 0).numpy()
+    array = clip.detach().float().cpu().clamp(0.0, 1.0).permute(1, 2, 3, 0).numpy()
     return np.rint(array * 255.0).astype(np.uint8)
 
 
