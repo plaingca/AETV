@@ -618,8 +618,21 @@ class AETVCodec:
             options.intra_op_num_threads = max(1, int(configured_threads))
         self.runtime_validation = None
         self.runtime_notice = ""
+        optimized = None
+        self._run_options = None
+        if use_dml and mode_name == "Q250" and self._onnx_recurrent and self._onnx_dtype == np.float16:
+            from .q250_directml import create_sessions
+
+            try:
+                optimized = create_sessions(ort, encoder_path, decoder_path, decoder_model, sha256_file)
+            except Exception as error:
+                # Older DirectML drivers can reject a fused operator or graph capture.
+                self.runtime_notice = f"Using standard DirectML Q250 inference: {error}"
         use_trt = False
-        if use_dml and mode_name == "AC16":
+        if optimized is not None:
+            self._encoder_session, self._decoder_session, self._run_options = optimized
+            self.runtime_notice = "DirectML Q250 is using the optimized FP16 graphs."
+        elif use_dml and mode_name == "AC16":
             from .runtime_validation import qualified_directml_sessions
             sessions, self.runtime_validation = qualified_directml_sessions(
                 ort, encoder_path, decoder_path, AETV_MODES[mode_name],
@@ -853,10 +866,8 @@ class AETVCodec:
                 else:
                     prev_frame = self._tx_state
                     has_state = np.ones((1, 1), dtype=self._onnx_dtype)
-                latents, next_prev = self._encoder_session.run(
-                    None,
-                    {"frames": video, "prev_frame": prev_frame, "has_state": has_state},
-                )
+                inputs = {"frames": video, "prev_frame": prev_frame, "has_state": has_state}
+                latents, next_prev = self._encoder_session.run(None, inputs, self._run_options)
                 self._tx_state = next_prev
                 return np.asarray(latents[0], dtype=np.float32)
             return self._encoder_session.run(None, {"frames": video})[0][0]
@@ -895,18 +906,12 @@ class AETVCodec:
                 else:
                     prev_z0, prev_z1, prev_rgb, prev_conf = self._rx_state
                     has_state = np.ones((1, 1), dtype=self._onnx_dtype)
-                recon, nz0, nz1, nrgb, nconf = self._decoder_session.run(
-                    None,
-                    {
-                        "latents": np.ascontiguousarray(z),
-                        "weights": np.ascontiguousarray(w),
-                        "prev_z0": prev_z0,
-                        "prev_z1": prev_z1,
-                        "prev_rgb": prev_rgb,
-                        "prev_conf": prev_conf,
-                        "has_state": has_state,
-                    },
-                )
+                inputs = {
+                    "latents": np.ascontiguousarray(z), "weights": np.ascontiguousarray(w),
+                    "prev_z0": prev_z0, "prev_z1": prev_z1, "prev_rgb": prev_rgb,
+                    "prev_conf": prev_conf, "has_state": has_state,
+                }
+                recon, nz0, nz1, nrgb, nconf = self._decoder_session.run(None, inputs, self._run_options)
                 if self.mode.name == "Q250" and not all(
                     np.isfinite(value).all() for value in (recon, nz0, nz1, nrgb, nconf)
                 ):

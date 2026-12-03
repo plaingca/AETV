@@ -133,8 +133,10 @@ def install_validation(window, app, config):
         "started": False,
         "finished": False,
         "tx_done": None,
+        "drain_gops": 0,
         "screenshot_gop": None,
     }
+    window.rx._errorArrived.connect(state["errors"].append)
     cancel = threading.Event()
     sent, received = [], []
     original_show = window.rx.preview._show_frame
@@ -243,6 +245,7 @@ def install_validation(window, app, config):
                     finish(window._last_codec_error)
                 return
             state["backend"], state["device"] = codec.backend, str(codec.device)
+            state["runtime_notice"] = getattr(codec, "runtime_notice", "")
             state["providers"] = (
                 codec._encoder_session.get_providers()
                 if codec.backend == "onnxruntime"
@@ -278,8 +281,12 @@ def install_validation(window, app, config):
             "failed",
             "cancelled",
         }:
-            if active["tx_done"] is None:
+            # A brief gap in the preview queue can occur while DirectML is
+            # decoding the next GOP. Let receive progress renew the drain time.
+            gops = window.rx.engine.state.gops
+            if active["tx_done"] is None or (mode.name == "Q250" and gops != active["drain_gops"]):
                 active["tx_done"] = time.monotonic()
+                active["drain_gops"] = gops
             if (
                 time.monotonic() - active["tx_done"] > 4
                 and not window.rx.preview._frames

@@ -76,11 +76,20 @@ must support that frequency.
 
 Q250 uses its guard pilot to acquire carrier offsets up to about 125 kHz
 and track drift during a burst. The manual RX correction in **RF details**
-shifts the center of that search. I/Q capture runs independently of
-demodulation for both radios. The Pluto receiver uses 1.024 MS/s and larger
+shifts the center of that search by up to ±125 kHz in Q250 mode. The
+appropriate correction depends on the two radios' oscillators. I/Q capture runs
+independently of demodulation for both radios. The Pluto receiver uses 1.024 MS/s and larger
 IIO buffers to reduce sample loss during USB transfers.
 
 Live receive keeps up to eight verified GOPs waiting for inference and discards
 older queued GOPs if decoding falls behind. Decoder state restarts when the
 counter sequence breaks. Q250 transmission through QuadRF uses its first TX
 antenna.
+
+The Windows GPU build runs the published FP16 model through DirectML. For
+Q250 it uses frame-wise 2D convolutions and fused normalization and attention.
+The first model load prepares the GPU graphs before
+opening a radio. To measure the local card, run
+`AETV-Benchmark.exe --mode Q250 --device dml --warmup 2 --repeats 12`.
+One Q250 GOP is 250 ms. Full-duplex codec headroom is 250 ms divided by
+encode-plus-decode time. The radio, demodulator and display take additional time.

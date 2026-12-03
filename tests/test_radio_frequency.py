@@ -16,6 +16,20 @@ from aetv.settings import StationSettings
 _APP = QApplication.instance() or QApplication([])
 
 
+def test_q250_radio_panel_and_validation_accept_measured_carrier_offset():
+    settings = StationSettings(mode="Q250", rx_source="pluto", sdr_rx_correction_hz=111000)
+    panel = RadioPanel(settings)
+    try:
+        assert not settings.validate(radio_tx=False)
+        assert panel.correction.value() == 111000
+        settings.mode = "V8"
+        panel.sync(settings)
+        assert panel.correction.maximum() == 25000
+        assert any("±25 kHz" in problem for problem in settings.validate(radio_tx=False))
+    finally:
+        panel.close()
+
+
 @pytest.mark.parametrize("backend", ["flex", "hamlib", "rigctld"])
 def test_hf_selector_emits_dial_without_overwriting_sdr(backend):
     panel = RadioPanel(StationSettings(cat_backend=backend, freq_mhz=7.088))

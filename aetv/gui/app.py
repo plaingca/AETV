@@ -552,6 +552,9 @@ class MainWindow(QMainWindow):
         codec_changed = mode != previous
         self.settings.mode = mode
         if codec_changed:
+            if abs(self.settings.sdr_rx_correction_hz) > self.settings.rx_correction_limit_hz:
+                self.settings.sdr_rx_correction_hz = 0.0
+            self.radio.sync(self.settings)
             # A local runtime bundle belongs to one geometry and cannot be reused
             # after selecting the other release mode.
             self.settings.checkpoint = ""

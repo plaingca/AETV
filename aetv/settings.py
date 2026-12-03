@@ -122,6 +122,10 @@ class StationSettings:
     window_layout: str = "split"
     tx_channel_profile: str = "radio"  # radio | a CHANNEL_PROFILES key
 
+    @property
+    def rx_correction_limit_hz(self) -> int:
+        return 125_000 if self.mode == "Q250" else 25_000
+
     def validate(self, *, radio_tx: bool = True, receive: bool = True) -> list[str]:
         """Validate shared settings and the hardware paths used by an action.
 
@@ -220,8 +224,9 @@ class StationSettings:
             if receive and ((self.rx_source == "pluto" and not 0 <= self.pluto_rx_gain <= 70)
                             or (self.rx_source == "rtlsdr" and not 0 <= self.rtl_rx_gain <= 49.6)):
                 problems.append("SDR receive gain is outside hardware bounds")
-            if not -25000 <= self.sdr_rx_correction_hz <= 25000:
-                problems.append("RX frequency correction must be within ±25 kHz")
+            limit = self.rx_correction_limit_hz
+            if not -limit <= self.sdr_rx_correction_hz <= limit:
+                problems.append(f"RX frequency correction must be within ±{limit // 1000} kHz")
         if receive and self.rx_source == "rtlsdr":
             if not 24 <= self.sdr_frequency_mhz <= 1765:
                 problems.append("RTL-SDR frequency must be 24–1765 MHz")

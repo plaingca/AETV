@@ -58,12 +58,11 @@ class RadioPanel(QWidget):
         self.rx_label = QLabel("RX gain")
         self.auto_correct = QCheckBox("Auto frequency correction (AC16)")
         self.correction = QDoubleSpinBox()
-        self.correction.setRange(-25000, 25000)
         self.correction.setDecimals(0)
         self.correction.setSingleStep(50)
         self.correction.setSuffix(" Hz")
         self.correction.setToolTip(
-            "Manual correction to the received signal offset; used when auto correction is disabled"
+            "Q250: center the carrier search on this offset. AC16: manual offset when auto correction is disabled."
         )
         self.apply = QPushButton("Apply RF settings")
         self.apply.setObjectName("applyRadioSettings")
@@ -165,6 +164,8 @@ class RadioPanel(QWidget):
         self.hackrf_lna.setValue(settings.hackrf_rx_lna_gain // 8)
         self.hackrf_vga.setValue(settings.hackrf_rx_vga_gain // 2)
         self.auto_correct.setChecked(settings.sdr_auto_correct)
+        limit = settings.rx_correction_limit_hz
+        self.correction.setRange(-limit, limit)
         self.correction.setValue(settings.sdr_rx_correction_hz)
         self.set_receive_source(settings.rx_source)
 

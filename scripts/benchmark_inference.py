@@ -119,6 +119,7 @@ def main() -> None:
     encode = _measure(lambda: codec.encode_gop(frames), codec.synchronize, args.repeats)
     decode = _measure(lambda: codec.decode_gop(latents, weights), codec.synchronize, args.repeats)
     cycle = [a + b for a, b in zip(encode, decode)]
+    gop_seconds = codec.mode.gop_frames / codec.mode.fps
     result = {
         "mode": codec.mode.name,
         "device": str(codec.device),
@@ -129,12 +130,14 @@ def main() -> None:
         "backend_version": codec.backend_version,
         "backend_threads": codec.cpu_threads,
         "runtime_validation": getattr(codec, "runtime_validation", None),
+        "runtime_notice": getattr(codec, "runtime_notice", ""),
         "encode_median_ms": round(statistics.median(encode) * 1000, 2),
         "decode_median_ms": round(statistics.median(decode) * 1000, 2),
         "cycle_median_ms": round(statistics.median(cycle) * 1000, 2),
-        "encode_realtime_headroom": round(1.0 / statistics.median(encode), 2),
-        "decode_realtime_headroom": round(1.0 / statistics.median(decode), 2),
-        "full_duplex_headroom": round(1.0 / statistics.median(cycle), 2),
+        "gop_seconds": gop_seconds,
+        "encode_realtime_headroom": round(gop_seconds / statistics.median(encode), 2),
+        "decode_realtime_headroom": round(gop_seconds / statistics.median(decode), 2),
+        "full_duplex_headroom": round(gop_seconds / statistics.median(cycle), 2),
         "repeats": args.repeats,
     }
     print(json.dumps(result, indent=2))

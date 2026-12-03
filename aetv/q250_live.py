@@ -462,6 +462,8 @@ def transmit_q250(iq, settings, cancel, progress):
                     to_send = iq8[offset:offset + 32768]
                     sent = radio.write(handle, mtu, to_send, cancel)
                     progress((offset + sent) / len(iq8))
-                    cancel.wait(max(0, start + (offset + sent) / rate - .10 - time.monotonic()))
+                    # Queue enough of the pre-encoded burst on the remote side
+                    # to ride out host scheduling stalls during GPU reception.
+                    cancel.wait(max(0, start + (offset + sent) / rate - .75 - time.monotonic()))
                 cancel.wait(max(0, start + len(iq8) / rate - time.monotonic()) + .12)
                 return not cancel.is_set()
