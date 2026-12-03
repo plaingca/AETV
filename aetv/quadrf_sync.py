@@ -19,7 +19,7 @@ from .beacon import (
     decode_superframe,
     encode_superframe,
 )
-from .quadrf_phy import (
+from .quadrf_waveform import (
     QUADRF_ACTIVE_BINS,
     QUADRF_FS,
     QUADRF_GOP_SAMPLES,

@@ -27,6 +27,14 @@ from aetv.quadrf_sync import (
 )
 
 
+def test_packaged_quadrf_receiver_acquires_four_channel_capture():
+    from aetv.quadrf_smoke import quadrf_receive_smoke
+
+    report = quadrf_receive_smoke()
+    assert report["verified_gops"] == 3
+    assert report["latent_correlation"] > 0.99
+
+
 def test_quadrf_beacon_preserves_payload_and_recovers_gop_counters():
     generator = torch.Generator().manual_seed(19)
     gops = modulate_quadrf_gop(

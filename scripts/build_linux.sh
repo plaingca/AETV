@@ -72,6 +72,7 @@ if [[ "$runtime" == gpu ]]; then
   common+=(--collect-all nvidia.cuda_runtime --collect-all nvidia.cublas --collect-all nvidia.cudnn)
 fi
 for model in "$runtime_models"/*; do
+  [[ "${model##*/}" == quadrf-h3-250k.* ]] && continue
   common+=(--add-data "$model:models")
 done
 
@@ -94,13 +95,14 @@ cp "$repo_root/README.md" "$repo_root/LICENSE" "$repo_root/NOTICE" \
   "$repo_root/FFMPEG-NOTICE.txt" "$app_dir/"
 mkdir -p "$app_dir/docs"
 cp "$repo_root/docs/ac16-gui-and-sdr.md" "$app_dir/docs/"
-cp "$repo_root/docs/sdr-portable-setup.md" "$app_dir/docs/"
+cp "$repo_root/docs/sdr-portable-setup.md" "$repo_root/docs/quadrf-receive.md" "$app_dir/docs/"
 cp "$repo_root/SDR-NOTICE.txt" "$app_dir/"
 mkdir -p "$app_dir/drivers/udev"
 cp /lib/udev/rules.d/60-librtlsdr0.rules "$app_dir/drivers/udev/"
 cp "$repo_root/scripts/60-aetv-pluto.rules" "$app_dir/drivers/udev/"
 cp "$hackrf_dir/53-hackrf.rules" "$app_dir/drivers/udev/"
 mkdir -p "$app_dir/drivers/sources" "$app_dir/drivers/licenses"
+cp "$repo_root/scripts/quadrf_rx_cap.cpp" "$app_dir/drivers/sources/"
 cp "$hackrf_dir/hackrf-2026.01.3.zip" "$app_dir/drivers/sources/"
 cp "$hackrf_dir/libhackrf-BSD-header.h" "$hackrf_dir/HackRF-COPYING.txt" "$app_dir/drivers/licenses/"
 for dependency in libiio0 rtl-sdr librtlsdr0 libusb-1.0-0 libserialport0 libxml2; do
@@ -112,6 +114,7 @@ done
 (
   cd "$app_dir"
   PATH='' ./AETV-Benchmark --sdr-smoke --json sdr-smoke.json
+  PATH='' ./AETV-Benchmark --quadrf-smoke --json quadrf-smoke.json
   PATH='' QT_QPA_PLATFORM=offscreen ./AETV --sdr-smoke sdr-gui-smoke.json
   ./AETV-Benchmark --video-save-smoke "$build_root/saved-video-smoke.mp4"
   test -s "$build_root/saved-video-smoke.mp4"

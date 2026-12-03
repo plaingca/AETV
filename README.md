@@ -245,3 +245,7 @@ and Pluto/RTL-SDR receive, plus experimental HackRF transmit/receive, an RF IQ
 waterfall, frequency dial, and separate gain
 controls. See [AC16 and SDR operation](docs/ac16-gui-and-sdr.md) for setup and
 portable-runtime details.
+
+The portable packages also include a Q250 receiver for four-channel ScaleRF
+QuadRF captures. See the [QuadRF receive guide](docs/quadrf-receive.md) for
+capture setup and MP4 decoding.

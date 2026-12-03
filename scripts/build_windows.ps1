@@ -38,7 +38,7 @@ $RuntimeModelDir = Join-Path $BuildRoot "models"
 & $Python (Join-Path $RepoRoot "scripts\fetch_release_runtime.py") `
     --output $RuntimeModelDir
 if ($LASTEXITCODE -ne 0) { throw "Release runtime model download failed" }
-$RuntimeModels = Get-ChildItem -LiteralPath $RuntimeModelDir -File
+$RuntimeModels = Get-ChildItem -LiteralPath $RuntimeModelDir -File -Exclude 'quadrf-h3-250k.*'
 
 if (Test-Path -LiteralPath $DistRoot) {
     Remove-Item -LiteralPath $DistRoot -Recurse -Force
@@ -127,11 +127,13 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "FFMPEG-NOTICE.txt") -Destination $A
 New-Item -ItemType Directory -Force -Path (Join-Path $AppDir "docs") | Out-Null
 Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\ac16-gui-and-sdr.md") -Destination (Join-Path $AppDir "docs")
 Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\sdr-portable-setup.md") -Destination (Join-Path $AppDir "docs")
+Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\quadrf-receive.md") -Destination (Join-Path $AppDir "docs")
 Copy-Item -LiteralPath (Join-Path $RepoRoot "SDR-NOTICE.txt") -Destination $AppDir
 Copy-Item -LiteralPath (Join-Path $SdrDir 'drivers') -Destination $AppDir -Recurse
 foreach ($Folder in @('licenses', 'sources')) {
     Copy-Item -LiteralPath (Join-Path $SdrDir $Folder) -Destination (Join-Path $AppDir "drivers\$Folder") -Recurse
 }
+Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\quadrf_rx_cap.cpp") -Destination (Join-Path $AppDir "drivers\sources")
 Copy-Item -LiteralPath (Join-Path $SdrDir 'dependencies.json') -Destination (Join-Path $AppDir 'drivers')
 
 # Test the actual frozen GUI and console entry points with no PATH-installed
@@ -151,6 +153,8 @@ try {
     }
     & (Join-Path $AppDir 'AETV-Benchmark.exe') --sdr-smoke --json (Join-Path $AppDir 'sdr-smoke.json')
     if ($LASTEXITCODE -ne 0) { throw 'Packaged SDR runtime check failed' }
+    & (Join-Path $AppDir 'AETV-Benchmark.exe') --quadrf-smoke --json (Join-Path $AppDir 'quadrf-smoke.json')
+    if ($LASTEXITCODE -ne 0) { throw 'Packaged QuadRF receive check failed' }
     $RigModels = & (Join-Path $AppDir '_internal\aetv\bin\rigctl.exe') -l
     if ($LASTEXITCODE -ne 0 -or -not ($RigModels -match 'Dummy')) {
         throw 'Packaged Hamlib discovery failed with the shared SDR dependencies'

@@ -243,6 +243,8 @@ def _display_video(frames: np.ndarray, fps: float) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .quadrf_receive import add_receive_arguments, receive_command
+
     parser = argparse.ArgumentParser(
         prog="aetv",
         description="Autoencoder Television: analog video over HF OFDM for amateur radio.",
@@ -276,6 +278,10 @@ def build_parser() -> argparse.ArgumentParser:
     recv.add_argument("--out", default="aetv_rx.mp4", help="decoded video path")
     recv.add_argument("--display", action="store_true", help="preview decoded frames")
     recv.set_defaults(func=cmd_receive)
+
+    quadrf = sub.add_parser("quadrf-receive", help="decode four-channel QuadRF Q250 IQ to MP4")
+    add_receive_arguments(quadrf)
+    quadrf.set_defaults(func=receive_command)
 
     sim = sub.add_parser("simulate", help="encode, impair, and decode without a radio")
     _add_common(sim)
