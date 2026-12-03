@@ -57,7 +57,8 @@ def _gop(iq, first, step):
 
 def _guard_offsets(iq, center, radius, limit):
     segment = iq[:, -65536:]
-    power = np.sum(np.abs(fft.fft(segment * np.hanning(segment.shape[-1]), axis=-1))**2, axis=0)
+    window = np.hanning(segment.shape[-1]).astype(np.float32)
+    power = np.sum(np.abs(fft.fft(segment * window, axis=-1))**2, axis=0)
     offsets = fft.fftfreq(segment.shape[-1], 1 / BASE_RATE) - PILOT_HZ
     candidates = np.flatnonzero((np.abs(offsets - center) <= radius) & (np.abs(offsets + PILOT_HZ) >= 3500))
     if not len(candidates):
@@ -102,14 +103,18 @@ class LiveQ250:
     def _search(self):
         data = self.buffer
         offsets = _guard_offsets(data, 0., 125_000, 2)
+        # Keep older samples for recovering preceding counters, while
+        # limiting the timing sweep to the most recent four GOPs.
+        sweep_start = data.shape[-1] - 4 * _GOP
         for offset in dict.fromkeys((*offsets, 0.)):
             shifted = _mix(data, offset, BASE_RATE)
-            for adjusted in (_pilot_correct(shifted, BASE_RATE), shifted):
+            candidates = (_pilot_correct(shifted, BASE_RATE), shifted) if offset in offsets else (shifted,)
+            for adjusted in candidates:
                 try:
-                    start, rate, timing, _ = acquire_quadrf_timing(adjusted[:, ::2], 3)
+                    start, rate, timing, _ = acquire_quadrf_timing(adjusted[:, sweep_start::2], 3)
                 except QuadRFLockError:
                     continue
-                start *= 2
+                start = 2 * start + sweep_start
                 step = _GOP * rate / QUADRF_FS
                 if start < -0.5 or start + 3 * step - 2 >= data.shape[-1]:
                     continue
@@ -165,9 +170,10 @@ class LiveQ250:
             # between two independent PLLs at 5.8 GHz. Track it within the
             # lock's neighborhood and accept an update only on a valid GOP.
             offsets = _guard_offsets(windowed, self.cfo, 1800, 1)
+            drift = [(offset + self.cfo) / 2 for offset in offsets]
             center = round(self.next) - lo
             candidate = None
-            for offset in dict.fromkeys((*offsets, self.cfo)):
+            for offset in dict.fromkeys((*drift, self.cfo)):
                 shifted = _mix(windowed, offset, BASE_RATE)
                 for corrected in (_pilot_correct(shifted, BASE_RATE), shifted):
                     verified = self._verified_gop(corrected, center, self.step, self.counter, self.callsign)
@@ -271,7 +277,7 @@ def receive_iq(settings, cancel):
         with _pluto(settings, True) as radio:
             rate = radio.sample_rate
             offset = settings.sdr_frequency_mhz * 1e6 - radio.rx_lo
-            with _pluto_iq_buffer(radio, cancel) as blocks:
+            with _buffer_iq(lambda stop: _pluto_blocks(radio, stop), cancel, "pluto", 16) as blocks:
                 yield blocks, rate, offset
         return
     frequency = round(settings.sdr_frequency_mhz * 1e6)
@@ -279,13 +285,35 @@ def receive_iq(settings, cancel):
         with radio.configured(RX, frequency - RADIO_IF, QUADRF_RX_RATE, settings.quadrf_rx_gain) as rate:
             offset = frequency - radio.get("Frequency", RX)
             with radio.stream(RX, (0, 1, 2, 3)) as (handle, mtu):
-                yield radio.receive(handle, mtu, cancel), rate, offset
+                def read(stop):
+                    return _batch_iq(radio.receive(handle, mtu, stop))
+                with _buffer_iq(read, cancel, "quadrf", 192) as blocks:
+                    yield blocks, rate, offset
+
+
+def _pluto_blocks(radio, stop):
+    while not stop.is_set():
+        yield np.asarray(radio.rx(), np.complex64)[None] / np.float32(2048)
+
+
+def _batch_iq(blocks):
+    batch, count = [], 0
+    for block in blocks:
+        if block is None:
+            batch, count = [], 0
+            yield None
+            continue
+        batch.append(block)
+        count += block.shape[-1]
+        if count >= 32768:
+            yield np.concatenate(batch, axis=-1)
+            batch, count = [], 0
 
 
 @contextmanager
-def _pluto_iq_buffer(radio, cancel):
-    """Keep USB DMA draining while the receiver searches for Q250 timing."""
-    pending = Queue(maxsize=64)
+def _buffer_iq(read_blocks, cancel, label, capacity):
+    """Drain the hardware stream while the receiver searches for Q250 timing."""
+    pending = Queue(maxsize=capacity)
     finished = threading.Event()
     stopped = threading.Event()
     gap = threading.Event()
@@ -293,8 +321,9 @@ def _pluto_iq_buffer(radio, cancel):
 
     def capture():
         try:
-            while not (stopped.is_set() or cancel.is_set()):
-                block = np.asarray(radio.rx(), np.complex64)[None] / np.float32(2048)
+            for block in read_blocks(stopped):
+                if cancel.is_set():
+                    break
                 try:
                     pending.put_nowait(block)
                 except Full:
@@ -322,7 +351,7 @@ def _pluto_iq_buffer(radio, cancel):
                         raise errors[0]
                     return
 
-    worker = threading.Thread(target=capture, name="aetv-pluto-iq", daemon=True)
+    worker = threading.Thread(target=capture, name=f"aetv-{label}-iq", daemon=True)
     worker.start()
     try:
         yield consume()
@@ -330,7 +359,7 @@ def _pluto_iq_buffer(radio, cancel):
         stopped.set()
         worker.join(timeout=3)
         if worker.is_alive():
-            raise TimeoutError("Pluto IQ read did not return before shutdown")
+            raise TimeoutError(f"{label} IQ read did not return before shutdown")
 
 
 def capture_q250(settings, cancel, receive_gop, preview, health):
@@ -341,7 +370,6 @@ def capture_q250(settings, cancel, receive_gop, preview, health):
         converter = _Downconverter(channels, rate, offset + settings.sdr_rx_correction_hz)
         decoder = LiveQ250(channels)
         preroll = None
-        batch, count = [], 0
         health["captured_iq_samples"] = 0
         for block in blocks:
             if block is None:
@@ -349,16 +377,10 @@ def capture_q250(settings, cancel, receive_gop, preview, health):
                 decoder = LiveQ250(channels)
                 preroll = None
                 converter = _Downconverter(channels, rate, offset + settings.sdr_rx_correction_hz)
-                batch, count = [], 0
                 continue
             health["captured_iq_samples"] += block.shape[-1]
-            batch.append(block)
-            count += block.shape[-1]
-            if count < 8192:
-                continue
-            base = converter(np.concatenate(batch, axis=-1))
+            base = converter(block)
             preview.write(base[0])
-            batch, count = [], 0
             for gop in decoder.feed(base):
                 if preroll is None:
                     preroll = gop.counter > MAX_FRAME_COUNTER - _PREROLL_GOPS
