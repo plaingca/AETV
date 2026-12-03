@@ -50,3 +50,10 @@ copies collected into PyInstaller's root. The Hamlib library itself is unchanged
   https://packages.msys2.org/packages/mingw-w64-x86_64-hackrf
   https://packages.msys2.org/packages/mingw-w64-x86_64-libusb
   https://packages.msys2.org/packages/mingw-w64-x86_64-libwinpthread
+
+QuadRF remote I/Q
+-----------------
+The portable builds include SoapySDR and SoapyRemote, distributed under
+Boost Software License 1.0. The notices are in drivers/licenses.
+Sources: https://github.com/pothosware/SoapySDR and
+https://github.com/pothosware/SoapyRemote.

@@ -16,6 +16,7 @@ import numpy as np
 from PySide6.QtCore import QTimer
 
 from aetv.codec import sha256_file
+from aetv.config import AETV_MODES
 from aetv.settings import StationSettings
 
 
@@ -35,8 +36,15 @@ def load_validation(path):
         tx_backend=config.get("transmitter", "pluto"),
         rx_source=config.get("receiver", "rtlsdr"),
         gops=gops,
+        tx_level=float(config.get("tx_level", StationSettings.tx_level)),
         torch_device=config.get("device", "cpu"),
         pluto_uri=config.get("pluto_uri", "ip:192.168.2.1"),
+        quadrf_tx_host=config.get("quadrf_tx_host", "quadrf.local"),
+        quadrf_rx_host=config.get("quadrf_rx_host", "quadrf.local"),
+        quadrf_tx_gain=float(config.get("quadrf_tx_gain", 0)),
+        quadrf_rx_gain=float(config.get("quadrf_rx_gain", 45)),
+        checkpoint=config.get("checkpoint", ""),
+        callsign=config.get("callsign", "N0CALL"),
         rtl_serial=config.get("rtl_serial", "1001"),
         hackrf_serial=config.get("hackrf_serial", ""),
         hackrf_tx_gain=int(config.get("hackrf_tx_gain", 0)),
@@ -56,8 +64,15 @@ def load_validation(path):
         av_microphone_mix=0,
     )
     problems = settings.validate()
-    if settings.tx_backend not in {"pluto", "hackrf"}:
-        problems.append("OTA validation requires a Pluto or HackRF transmitter")
+    if settings.tx_backend not in {"pluto", "hackrf", "quadrf"}:
+        problems.append("OTA validation requires a Pluto, HackRF or QuadRF transmitter")
+    if settings.mode == "Q250" and gops < 3:
+        problems.append("Q250 OTA validation needs at least three GOPs")
+    if settings.mode == "Q250" and settings.rx_source == settings.tx_backend:
+        from aetv.soapy_remote import same_endpoint
+
+        if settings.tx_backend == "pluto" or same_endpoint(settings.quadrf_tx_host, settings.quadrf_rx_host):
+            problems.append("Q250 OTA validation needs separate TX and RX radios")
     if settings.tx_backend == "hackrf" and settings.rx_source == "hackrf":
         problems.append("HackRF is half duplex; OTA validation needs a separate Pluto or RTL receiver")
     if problems:
@@ -72,12 +87,13 @@ def install_validation(window, app, config):
     output = Path(config["output"])
     output.mkdir(parents=True, exist_ok=False)
     source_path = Path(config["source"])
-    source = np.load(source_path, mmap_mode="r")[: window.settings.gops * 10]
+    mode = AETV_MODES[window.settings.mode]
+    source = np.load(source_path, mmap_mode="r")[: window.settings.gops * mode.gop_frames]
     if (
-        source.shape != (window.settings.gops * 10, 144, 256, 3)
+        source.shape != (window.settings.gops * mode.gop_frames, mode.height, mode.width, 3)
         or source.dtype != np.uint8
     ):
-        raise ValueError("Expected AC16 RGB source frames")
+        raise ValueError(f"Expected {mode.name} RGB source frames")
     started = time.monotonic()
     state = dict(
         source_sha256=sha256_file(source_path),
@@ -87,8 +103,13 @@ def install_validation(window, app, config):
             for key in (
                 "rx_source",
                 "tx_backend",
+                "tx_level",
                 "sdr_frequency_mhz",
                 "pluto_uri",
+                "quadrf_rx_host",
+                "quadrf_tx_host",
+                "quadrf_rx_gain",
+                "quadrf_tx_gain",
                 "rtl_serial",
                 "hackrf_serial",
                 "hackrf_tx_gain",
@@ -110,10 +131,19 @@ def install_validation(window, app, config):
     )
     active = {
         "started": False,
+        "sent": False,
         "finished": False,
         "tx_done": None,
+        "drain_gops": 0,
         "screenshot_gop": None,
     }
+    window.rx._errorArrived.connect(state["errors"].append)
+
+    def record_tx_start(tx):
+        if tx.phase.value == "sending" and "tx_stream_started" not in state:
+            state["tx_stream_started"] = time.monotonic()
+
+    window.tx._stateArrived.connect(record_tx_start)
     cancel = threading.Event()
     sent, received = [], []
     original_show = window.rx.preview._show_frame
@@ -130,7 +160,7 @@ def install_validation(window, app, config):
 
         def feed():
             for index, frame in enumerate(source):
-                deadline = epoch + index / 10
+                deadline = epoch + index / mode.fps
                 if cancel.wait(max(0, deadline - time.monotonic())):
                     return
                 state["input_frames"].append(
@@ -166,17 +196,21 @@ def install_validation(window, app, config):
         window.tx.cancel()
         if window.tx._thread is not None:
             window.tx._thread.join(timeout=8)
-        video = window.rx.engine.last_video
+        video = window.rx.engine._received_video()
         state.update(
             gops=window.rx.engine.state.gops,
             tx_phase=window.tx.engine.state.phase.value,
             tx_message=window.tx.engine.state.message,
             requested_gops=window.settings.gops,
             displayed_frames=len(state["displayed"]),
+            playout_health=dict(window.rx.preview.health),
             tx_timings=window.tx.engine.gop_timings,
+            rx_health=window.rx.engine.health,
         )
         if video is not None:
             np.save(output / "received.npy", video)
+            state["received_frames"] = len(video)
+            state["video_pixel_range"] = int(video.max()) - int(video.min())
         np.save(output / "sent-latents.npy", np.asarray(sent))
         np.save(output / "received-latents.npy", np.asarray(received))
         window.grab().save(str(output / "gui.png"))
@@ -190,11 +224,17 @@ def install_validation(window, app, config):
             state["correct_chronology"] = bool(
                 np.array_equal(similarity.argmax(1), np.arange(len(tx)))
             )
+        displayed = state["displayed_frames"] == len(source)
+        if mode.name == "Q250":
+            displayed = (state["displayed_frames"] > 0
+                         and state["displayed_frames"] + state["playout_health"]["trimmed_frames"] == len(source)
+                         and state.get("received_frames") == len(source)
+                         and state.get("video_pixel_range", 0) > 0)
         state["passed"] = bool(
             not state["errors"]
             and state["gops"] == window.settings.gops
             and state["tx_phase"] == "done"
-            and state["displayed_frames"] == len(source)
+            and displayed
             and state.get("correct_chronology", False)
             and min(state.get("latent_cosines", [0])) > 0.8
         )
@@ -212,6 +252,7 @@ def install_validation(window, app, config):
                     finish(window._last_codec_error)
                 return
             state["backend"], state["device"] = codec.backend, str(codec.device)
+            state["runtime_notice"] = getattr(codec, "runtime_notice", "")
             state["providers"] = (
                 codec._encoder_session.get_providers()
                 if codec.backend == "onnxruntime"
@@ -240,6 +281,15 @@ def install_validation(window, app, config):
             if not window.rx.start():
                 finish(window.rx.status.text())
                 return
+            return
+        if not active["sent"]:
+            # Listen opens the remote radio asynchronously. Start the timed
+            # source when RX has samples, including with a low-latency sender.
+            if mode.name == "Q250" and not window.rx.engine.health.get("captured_iq_samples"):
+                if state["errors"]:
+                    finish()
+                return
+            active["sent"] = True
             window.tx.send()
             return
         if not window.tx.transmitting() and window.tx.engine.state.phase.value in {
@@ -247,8 +297,12 @@ def install_validation(window, app, config):
             "failed",
             "cancelled",
         }:
-            if active["tx_done"] is None:
+            # A brief gap in the preview queue can occur while DirectML is
+            # decoding the next GOP. Let receive progress renew the drain time.
+            gops = window.rx.engine.state.gops
+            if active["tx_done"] is None or (mode.name == "Q250" and gops != active["drain_gops"]):
                 active["tx_done"] = time.monotonic()
+                active["drain_gops"] = gops
             if (
                 time.monotonic() - active["tx_done"] > 4
                 and not window.rx.preview._frames

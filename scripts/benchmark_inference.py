@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import statistics
+import sys
 import time
 from pathlib import Path
 
@@ -31,6 +32,16 @@ def _measure(call, synchronize, repeats: int) -> list[float]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["quadrf-receive"]:
+        from aetv.quadrf_receive import add_receive_arguments, receive_command
+
+        receive_parser = argparse.ArgumentParser(
+            prog=f"{parser.prog} quadrf-receive", description="Decode a four-channel Q250 capture to MP4."
+        )
+        add_receive_arguments(receive_parser)
+        receive_command(receive_parser.parse_args(sys.argv[2:]))
+        return
+    parser.epilog = "Use 'quadrf-receive --help' for Q250 receive."
     parser.add_argument("--mode", choices=RELEASE_MODES, default="V8")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--device", default="cpu")
@@ -39,6 +50,8 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--json", type=Path, help="also write machine-readable results")
     parser.add_argument("--sdr-smoke", action="store_true", help="check bundled RTL-SDR, Pluto and HackRF transports without opening hardware")
+    parser.add_argument("--quadrf-smoke", action="store_true", help="check four-channel Q250 IQ acquisition and demodulation")
+    parser.add_argument("--soapy-smoke", action="store_true", help="also load the packaged SoapySDR client without opening a radio")
     parser.add_argument(
         "--video-save-smoke",
         type=Path,
@@ -48,6 +61,21 @@ def main() -> None:
     parser.add_argument("--av-output", type=Path, help="save the recovered A/V validation MP4")
     parser.add_argument("--av-source", type=Path, help="optional RGB .npy frames for A/V validation")
     args = parser.parse_args()
+
+    if args.quadrf_smoke:
+        from aetv.quadrf_smoke import quadrf_receive_smoke
+
+        result = quadrf_receive_smoke()
+        if args.soapy_smoke:
+            from aetv.soapy_remote import _runtime
+
+            _runtime()
+            result["soapy_remote_loaded"] = True
+        text = json.dumps(result, indent=2) + "\n"
+        print(text, end="")
+        if args.json:
+            args.json.write_text(text, encoding="utf-8")
+        return
 
     if args.sdr_smoke:
         from aetv.sdr import sdr_runtime_smoke
@@ -91,6 +119,7 @@ def main() -> None:
     encode = _measure(lambda: codec.encode_gop(frames), codec.synchronize, args.repeats)
     decode = _measure(lambda: codec.decode_gop(latents, weights), codec.synchronize, args.repeats)
     cycle = [a + b for a, b in zip(encode, decode)]
+    gop_seconds = codec.mode.gop_frames / codec.mode.fps
     result = {
         "mode": codec.mode.name,
         "device": str(codec.device),
@@ -101,12 +130,14 @@ def main() -> None:
         "backend_version": codec.backend_version,
         "backend_threads": codec.cpu_threads,
         "runtime_validation": getattr(codec, "runtime_validation", None),
+        "runtime_notice": getattr(codec, "runtime_notice", ""),
         "encode_median_ms": round(statistics.median(encode) * 1000, 2),
         "decode_median_ms": round(statistics.median(decode) * 1000, 2),
         "cycle_median_ms": round(statistics.median(cycle) * 1000, 2),
-        "encode_realtime_headroom": round(1.0 / statistics.median(encode), 2),
-        "decode_realtime_headroom": round(1.0 / statistics.median(decode), 2),
-        "full_duplex_headroom": round(1.0 / statistics.median(cycle), 2),
+        "gop_seconds": gop_seconds,
+        "encode_realtime_headroom": round(gop_seconds / statistics.median(encode), 2),
+        "decode_realtime_headroom": round(gop_seconds / statistics.median(decode), 2),
+        "full_duplex_headroom": round(gop_seconds / statistics.median(cycle), 2),
         "repeats": args.repeats,
     }
     print(json.dumps(result, indent=2))

@@ -229,7 +229,18 @@ BAND_A = AETVBandGeometry(
     fs=48000,
 )
 
-BANDS = {"N": BAND_N, "W": BAND_W, "M": BAND_M, "U": BAND_U, "A": BAND_A}
+# Q250 is the 5.8 GHz QuadRF narrowband IQ waveform (256 kSps baseband,
+# 96 active subcarriers, 192 kHz OBW99, 250 ms GOP, 19,056 JSCC latents/GOP).
+BAND_Q250_GEOM = AETVBandGeometry(
+    name="Q250", carriers=96, carrier0_hz=-96000, fcenter_hz=0,
+    beacon_carrier=-1, latent_carriers=96,
+    latents_per_frame=19056 // 4, latents_per_gop=19056,
+    tx_bandpass=(0.0, 99000.0),
+    pilot_quadrants=(),
+    fs=256000,
+)
+
+BANDS = {"N": BAND_N, "W": BAND_W, "M": BAND_M, "U": BAND_U, "A": BAND_A, "Q250": BAND_Q250_GEOM}
 
 
 
@@ -390,15 +401,22 @@ AETV_MODES["AC16"] = AETVModeSpec(
     description="Experimental asymmetric context I/P: 256x144 @ 10 fps, 16 kHz",
 )
 
+AETV_MODES["Q250"] = AETVModeSpec(
+    name="Q250", index=13, band="Q250", width=512, height=288, fps=16.0,
+    gop_frames=4, latents_per_gop=19056, causal=True,
+    description="H3-QuadRF 5.8 GHz: 512x288 @ 16 fps, 192 kHz narrowband IQ",
+)
+
 # Modes with pinned, checksum-verified release checkpoints. Historical modes
 # remain decodable at the protocol layer, but are intentionally hidden from the
 # release GUI until they have validated weights of their own.
-RELEASE_MODES: tuple[str, ...] = ("V8", "V9", "V7", "AC16")
+RELEASE_MODES: tuple[str, ...] = ("V8", "V9", "V7", "AC16", "Q250")
 RELEASE_MODE_LABELS = {
     "AC16": "AC16 · 16 kHz — 256×144 @ 10 fps",
     "V8": "Standard channel — 192×108 @ 6 fps",
     "V9": "Wide 4 kHz — 192×108 @ 6 fps",
     "V7": "Wide 8 kHz — 256×144 @ 12 fps",
+    "Q250": "Q250 · 250 kHz IQ — 512×288 @ 16 fps",
 }
 
 

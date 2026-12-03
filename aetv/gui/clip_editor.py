@@ -205,10 +205,11 @@ class ClipEditorDialog(QDialog):
 
         self.in_point = self._time_spin()
         self.out_point = self._time_spin()
-        minimum_segment = min(1.0, self.duration_s)
+        self.gop_seconds = mode.gop_frames / mode.fps
+        minimum_segment = min(self.gop_seconds, self.duration_s)
         self.in_point.setRange(0.0, max(0.0, self.duration_s - minimum_segment))
         self.out_point.setRange(minimum_segment, self.duration_s)
-        default_end = min(self.duration_s, max(1.0, float(default_duration_s)))
+        default_end = min(self.duration_s, max(self.gop_seconds, float(default_duration_s)))
         if initial is not None:
             start = min(initial.start_s, max(0.0, self.duration_s - minimum_segment))
             end = min(self.duration_s, max(start + minimum_segment, initial.end_s))
@@ -303,7 +304,7 @@ class ClipEditorDialog(QDialog):
             return
         start = round(1000.0 * self.in_point.value() / self.duration_s)
         end = round(1000.0 * self.out_point.value() / self.duration_s)
-        minimum_gap = max(1, round(1000.0 * min(1.0, self.duration_s) / self.duration_s))
+        minimum_gap = max(1, round(1000.0 * min(self.gop_seconds, self.duration_s) / self.duration_s))
         self.timeline.set_trim(start, end, minimum_gap)
 
     def _seek_to(self, seconds: float) -> None:
@@ -327,7 +328,7 @@ class ClipEditorDialog(QDialog):
     def _validate_range(self, _value: float | None = None) -> None:
         start = self.in_point.value()
         end = self.out_point.value()
-        minimum_segment = min(1.0, self.duration_s)
+        minimum_segment = min(self.gop_seconds, self.duration_s)
         if end - start < minimum_segment:
             sender = self.sender()
             if sender is self.in_point:
@@ -335,18 +336,16 @@ class ClipEditorDialog(QDialog):
             else:
                 self.in_point.setValue(max(0.0, end - minimum_segment))
             start, end = self.in_point.value(), self.out_point.value()
-        whole_gops = max(1, int(end - start))
+        whole_gops = max(1, int((end - start) / self.gop_seconds + 1e-8))
         self.duration_label.setText(
-            f"{end - start:.2f} s selected · {whole_gops} whole 1-second GOP{'s' if whole_gops != 1 else ''}"
+            f"{end - start:.2f} s selected · {whole_gops} whole GOP{'s' if whole_gops != 1 else ''}"
         )
         self._sync_timeline_trim()
 
     def edit(self) -> ClipEdit:
         start = self.in_point.value()
-        # Radio frames are prepared in whole one-second GOPs. Keep the chosen
-        # in point and clamp the out point to the last complete GOP.
-        gops = max(1, int(self.out_point.value() - start))
-        end = min(self.duration_s, start + gops)
+        gops = max(1, int((self.out_point.value() - start) / self.gop_seconds + 1e-8))
+        end = min(self.duration_s, start + gops * self.gop_seconds)
         return ClipEdit(
             path=self.path,
             start_s=start,

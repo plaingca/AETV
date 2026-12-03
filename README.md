@@ -11,24 +11,54 @@
   <a href="https://github.com/plaingca/AETV/actions/workflows/release-packages.yml"><img src="https://github.com/plaingca/AETV/actions/workflows/release-packages.yml/badge.svg" alt="Release packages"></a>
 </p>
 
-AETV sends moving color video over amateur-radio audio paths. It uses a learned
-video codec and an OFDM waveform designed to fade gracefully as noise and
-multipath increase—more like analog television than an all-or-nothing video
-call.
+AETV sends moving color video over amateur-radio audio paths and direct SDR
+links. It uses a learned video codec and an OFDM waveform designed to fade
+gracefully as noise and multipath increase—more like analog television than
+an all-or-nothing video call.
 
 The station app handles camera or file playback, reception, soundcards,
 FlexRadio network audio, CAT/PTT, public KiwiSDR monitoring, and local channel
 simulation from one window.
 
-## Two release modes
+## Release modes
 
-| Mode | Best for | Picture | Radio audio |
+| Mode | Best for | Picture | Radio path |
 |---|---|---:|---:|
 | **Standard channel** | Typical HF/VHF SSB paths and CPU-only stations | 192×108 at 6 fps | Fits a standard transmit channel |
+| **Wide 4 kHz** | Radios with a 4 kHz audio path | 192×108 at 6 fps | 4 kHz audio channel |
 | **Wide 8 kHz** | Higher-detail links through FlexRadio or other wide audio paths | 256×144 at 12 fps | 8 kHz occupied bandwidth, 24 kHz audio |
+| **AC16** | Wider video or audio/video SDR links | 256×144 at 10 fps | 16 kHz video or 20 kHz A/V |
+| **Q250 (H3)** | Live ScaleRF QuadRF and PlutoSDR links | 512×288 at 16 fps | 250 kHz I/Q channel |
 
-Only these checksum-verified modes appear in the release GUI. Both stations
-must select the same mode.
+Select the same mode at both stations.
+
+### Get on air with QuadRF and the H3 model
+
+Q250 uses the **QuadRF H3** video model. You can link two QuadRFs or stream
+between a QuadRF and a PlutoSDR in either direction. The QuadRF receiver
+combines four antenna channels.
+
+1. Open **File > Model Manager**, select **Q250**, and click **Download selected**.
+   The checksum-verified FP16 ONNX bundle is about 5.6 GB.
+   [H3 model manifest](https://huggingface.co/AETV/AETV/blob/24f14c11a5917eb2bb72600220bdb81ed72f92da/quadrf-h3-250k.runtime.json)
+2. Select **Q250** in the station window and choose **QuadRF** or **PlutoSDR**
+   under **Receive**. In **RF details**, enter the QuadRF
+   address (usually `quadrf.local:55132`) or the Pluto URI (usually
+   `ip:192.168.2.1`). With two QuadRFs, enter distinct TX and RX addresses.
+3. Set the same **RF center** on both ends, leave **Auto frequency correction**
+   enabled and click **Listen**. The waterfall covers 500 kHz and the receive
+   status shows the measured offset after lock.
+4. On the transmitter, select **Radio** and your device under **Transmit via**.
+   Select **Webcam** or **Screen** and press **Send** to stream new frames
+   while capture continues. **Length** sets the number of four-frame groups.
+   Select **Stream until cancelled** for an open-ended transmission, then
+   press **Cancel** to release the radio.
+
+On Windows, use the GPU package for DirectML inference. To check your GPU,
+run `.\AETV-Benchmark.exe --mode Q250 --device dml --warmup 2 --repeats 12`
+from the extracted folder. Four frames take 250 ms on air. The setup guide
+covers gains, receiver frequency correction, and decoding a saved capture.
+[QuadRF and PlutoSDR guide](docs/quadrf-receive.md#live-receive-and-transmit-in-the-gui)
 
 ## See it over the channel
 
@@ -67,11 +97,11 @@ off-air receiver-validation sweep and the full measurement notes are in
 3. Run `AETV.exe`.
 
 The portable builds include Python and the app libraries, but no model weights
-or PyTorch. When neither release mode has a valid model, the first launch opens
+or PyTorch. When no release mode has a valid model, the first launch opens
 **Model Manager** and asks which checksum-pinned ONNX bundles to download from
-[AETV/AETV on Hugging Face](https://huggingface.co/AETV/AETV). Each selected mode
-is about 206 MiB and shows download progress. Open **File > Model Manager** later
-to install or verify the other mode. Models are cached in
+[AETV/AETV on Hugging Face](https://huggingface.co/AETV/AETV). Download sizes
+vary by mode. Open **File > Model Manager** later to install or verify another
+model. Models are cached in
 `%LOCALAPPDATA%\AETV\models` on Windows and `$XDG_CACHE_HOME/aetv/models` (or
 `~/.cache/aetv/models`) on Linux. `AETV_MODEL_DIR` overrides that location.
 Windows may show a SmartScreen prompt until release binaries are code-signed.
@@ -84,7 +114,7 @@ loaded Hamlib 4.7.2 runtime under LGPL-2.1-or-later, its licence, and an exact
 source link. The DLL remains replaceable with an ABI-compatible Hamlib build.
 
 Choose the CPU build for the Standard channel mode. Choose the GPU build for
-Wide 8 kHz or for extra processing headroom. It uses Windows DirectML, so it can
+Wide 8 kHz, Q250, or extra processing headroom. It uses Windows DirectML, so it can
 run on current NVIDIA, AMD, and Intel GPUs without bundling the multi-gigabyte
 CUDA/cuDNN training stack, and it still has a CPU fallback.
 
@@ -95,8 +125,8 @@ files to GitHub Releases.
 
 ## What hardware works?
 
-One GOP represents one second on air, so encode or decode must finish inside
-one second for live operation.
+For the Standard channel and Wide 8 kHz measurements below, one group of
+pictures (GOP) represents one second on air. Q250 has a 250 ms GOP budget.
 
 Measured on a Ryzen 7 5800X (8 cores/16 threads):
 
@@ -131,7 +161,8 @@ Detailed methodology and current machine results live in
 ## First contact
 
 - Enter your callsign in **Settings**.
-- Pick **Standard channel** unless both ends have an 8 kHz audio path.
+- For a standard SSB audio path select **Standard channel**. For a QuadRF link
+  select **Q250** and follow the setup steps above.
 - Select the radio input/output devices and configure CAT/PTT if desired.
 - Audio settings can optionally emit or receive an analytic stereo I/Q signal
   with independent I/Q↔L/R or I/Q↔R/L mappings. Mono remains the default in

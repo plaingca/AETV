@@ -156,18 +156,23 @@ class IQPreview:
         self.frequency_hz = frequency_hz
         self.lo_hz = frequency_hz + 100000
         self.bandwidth_hz = mode.geometry.tx_bandpass[1] - mode.geometry.tx_bandpass[0]
+        self.display_span_hz = 96_000
+        if mode.name == "Q250":
+            self.bandwidth_hz = 250_000
+            # Include both channel edges at either end of the AFC range.
+            self.display_span_hz = 500_000
         self._values = np.empty(0, np.complex64)
         self._lock = threading.Lock()
         self.sequence = 0
 
     def write(self, values):
         with self._lock:
-            self._values = np.asarray(values[-65536:], np.complex64).copy()
+            self._values = np.asarray(values, np.complex64)[..., -65536:].copy()
             self.sequence += 1
 
     def tail(self, n):
         with self._lock:
-            return self._values[-n:].copy()
+            return self._values[..., -n:].copy()
 
 
 class SDRCapture:

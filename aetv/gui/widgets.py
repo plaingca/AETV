@@ -306,7 +306,9 @@ class VideoView(QWidget):
 
     def _start_playout(self) -> None:
         self._prebuffer_timer.stop()
-        self._playout_deadline = time.monotonic()
+        # Python 3.12 on Windows uses a coarse tick for time.monotonic().
+        # Use the performance counter to decide when a display frame is late.
+        self._playout_deadline = time.perf_counter()
         self._advance_frame()
 
     def _advance_frame(self) -> None:
@@ -316,7 +318,7 @@ class VideoView(QWidget):
             self._timer.stop()
             self._playout_deadline = None
             return
-        now = time.monotonic()
+        now = time.perf_counter()
         period = 1.0 / max(self._fps, 1e-6)
         if self._playout_deadline is not None:
             late = max(0., now - self._playout_deadline)

@@ -18,6 +18,10 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     for mode in RELEASE_MODES:
+        # The Q250 bundle is downloaded on demand. Its external ONNX weights
+        # alone exceed 5 GB and never ship inside the portable packages.
+        if mode == "Q250":
+            continue
         print(f"{mode}: {download_runtime_bundle(mode, destination=args.output)}")
 
 

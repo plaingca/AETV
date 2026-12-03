@@ -61,10 +61,14 @@ class StationSettings:
     tx_audio_mode: str = "mono"  # mono | iq
     tx_iq_mapping: str = "iq_lr"  # iq_lr | iq_rl
     tx_level: float = 0.7
-    rx_source: str = "soundcard"  # soundcard | flex | kiwi | pluto | rtlsdr | hackrf
-    tx_backend: str = "audio"  # audio | pluto | hackrf
+    rx_source: str = "soundcard"  # soundcard | flex | kiwi | pluto | rtlsdr | hackrf | quadrf
+    tx_backend: str = "audio"  # audio | pluto | hackrf | quadrf
     sdr_frequency_mhz: float = 439.0
     pluto_uri: str = "ip:192.168.2.1"
+    quadrf_rx_host: str = "quadrf.local"
+    quadrf_tx_host: str = "quadrf.local"
+    quadrf_rx_gain: float = 45.0
+    quadrf_tx_gain: float = 0.0
     rtl_serial: str = "1001"
     hackrf_serial: str = ""  # empty selects the first available HackRF
     hackrf_tx_gain: int = 0
@@ -118,6 +122,10 @@ class StationSettings:
     window_layout: str = "split"
     tx_channel_profile: str = "radio"  # radio | a CHANNEL_PROFILES key
 
+    @property
+    def rx_correction_limit_hz(self) -> int:
+        return 125_000 if self.mode == "Q250" else 25_000
+
     def validate(self, *, radio_tx: bool = True, receive: bool = True) -> list[str]:
         """Validate shared settings and the hardware paths used by an action.
 
@@ -154,7 +162,7 @@ class StationSettings:
             problems.append(f"unknown TX channel profile {self.tx_channel_profile!r}")
         if self.cat_backend not in {"none", "hamlib", "rigctld", "flex", "rts", "dtr"}:
             problems.append(f"unknown CAT backend {self.cat_backend!r}")
-        if self.rx_source not in {"soundcard", "flex", "kiwi", "pluto", "rtlsdr", "hackrf"}:
+        if self.rx_source not in {"soundcard", "flex", "kiwi", "pluto", "rtlsdr", "hackrf", "quadrf"}:
             problems.append(f"unknown receive source {self.rx_source!r}")
         if receive and self.rx_source == "kiwi":
             if not self.kiwi_host:
@@ -169,6 +177,29 @@ class StationSettings:
                 problems.append("AC16 A/V requires a 20 kHz receive path: use SDR or a 48 kHz soundcard")
             if radio_tx and self.tx_backend == "audio" and self.cat_backend == "flex" and self.flex_native_audio:
                 problems.append("AC16 A/V exceeds native Flex audio bandwidth; use SDR or a 48 kHz soundcard")
+        if self.mode == "Q250":
+            if radio_tx and self.tx_backend not in {"pluto", "quadrf"}:
+                problems.append("Q250 transmit requires PlutoSDR or QuadRF")
+            if receive and self.rx_source not in {"pluto", "quadrf"}:
+                problems.append("Q250 receive requires PlutoSDR or QuadRF")
+        for active, host, gain, label in (
+            (radio_tx and self.tx_backend == "quadrf", self.quadrf_tx_host, self.quadrf_tx_gain, "transmit"),
+            (receive and self.rx_source == "quadrf", self.quadrf_rx_host, self.quadrf_rx_gain, "receive"),
+        ):
+            if not active:
+                continue
+            from .soapy_remote import validate_endpoint
+
+            if self.mode != "Q250":
+                problems.append("Select Q250 to use QuadRF")
+            if not 4900.35 <= self.sdr_frequency_mhz <= 6000:
+                problems.append("QuadRF frequency must be 4900.35–6000 MHz")
+            try:
+                validate_endpoint(host)
+            except ValueError as error:
+                problems.append(f"QuadRF {label}: {error}")
+            if not 0 <= gain <= 63:
+                problems.append(f"QuadRF {label} gain must be 0–63 dB")
         if self.prop_antenna_pattern not in {"unknown", "dipole", "directional"}:
             problems.append(f"unknown propagation antenna pattern {self.prop_antenna_pattern!r}")
         if radio_tx and self.tx_backend == "audio" and self.cat_backend == "flex" and not self.flex_host:
@@ -179,9 +210,9 @@ class StationSettings:
             problems.append("Flex host is empty")
         if radio_tx and self.tx_backend == "audio" and self.cat_backend in {"rts", "dtr"} and not self.serial_port:
             problems.append("serial PTT port is empty")
-        if self.tx_backend not in {"audio", "pluto", "hackrf"}:
+        if self.tx_backend not in {"audio", "pluto", "hackrf", "quadrf"}:
             problems.append("unknown transmit backend")
-        using_sdr = (radio_tx and self.tx_backend in {"pluto", "hackrf"}) or (receive and self.rx_source in {"pluto", "rtlsdr", "hackrf"})
+        using_sdr = (radio_tx and self.tx_backend in {"pluto", "hackrf", "quadrf"}) or (receive and self.rx_source in {"pluto", "rtlsdr", "hackrf", "quadrf"})
         using_pluto = (radio_tx and self.tx_backend == "pluto") or (receive and self.rx_source == "pluto")
         if using_sdr:
             if using_pluto and not 70 <= self.sdr_frequency_mhz <= 6000:
@@ -193,8 +224,9 @@ class StationSettings:
             if receive and ((self.rx_source == "pluto" and not 0 <= self.pluto_rx_gain <= 70)
                             or (self.rx_source == "rtlsdr" and not 0 <= self.rtl_rx_gain <= 49.6)):
                 problems.append("SDR receive gain is outside hardware bounds")
-            if not -25000 <= self.sdr_rx_correction_hz <= 25000:
-                problems.append("RX frequency correction must be within ±25 kHz")
+            limit = self.rx_correction_limit_hz
+            if not -limit <= self.sdr_rx_correction_hz <= limit:
+                problems.append(f"RX frequency correction must be within ±{limit // 1000} kHz")
         if receive and self.rx_source == "rtlsdr":
             if not 24 <= self.sdr_frequency_mhz <= 1765:
                 problems.append("RTL-SDR frequency must be 24–1765 MHz")

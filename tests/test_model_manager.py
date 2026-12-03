@@ -106,6 +106,7 @@ def test_tx_mode_request_updates_config_and_starts_model_load(monkeypatch):
         settings=settings,
         station=SimpleNamespace(settings=settings),
         tx=SimpleNamespace(transmitting=lambda: False),
+        radio=SimpleNamespace(sync=lambda settings: None),
         rx=SimpleNamespace(listening=lambda: False),
         waterfall=SimpleNamespace(set_mode=lambda mode: setattr(window, "waterfall_mode", mode)),
         _refresh_station_label=lambda: None,

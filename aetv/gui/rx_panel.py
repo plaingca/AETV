@@ -458,6 +458,7 @@ class ReceivePanel(QWidget):
         self.source.addItem("PlutoSDR", "pluto")
         self.source.addItem("RTL-SDR", "rtlsdr")
         self.source.addItem("HackRF (experimental)", "hackrf")
+        self.source.addItem("QuadRF", "quadrf")
         self.source.currentIndexChanged.connect(self._sync_source_visibility)
         self.input_device = QComboBox()
         self.playback_label = QLabel("Program audio to")
@@ -1058,7 +1059,7 @@ class ReceivePanel(QWidget):
     def _on_error(self, message: str) -> None:
         self.status.setText(message)
         self.logMessage.emit(message)
-        if self.station.settings.rx_source in {"pluto", "rtlsdr", "hackrf"} and self.listening():
+        if self.station.settings.rx_source in {"pluto", "rtlsdr", "hackrf", "quadrf"} and self.listening():
             self.stop()
 
     def _show_video(self, video, state: RxState) -> None:
@@ -1067,11 +1068,11 @@ class ReceivePanel(QWidget):
             video,
             fps=mode.fps,
             prebuffer_frames=mode.gop_frames,
-            boundary_blend_frames=0 if mode.name == "AC16" else 4,
+            boundary_blend_frames=0 if mode.name in {"AC16", "Q250"} else 4,
             max_queue_frames=(
                 mode.gop_frames + max(1, round(.2 * mode.fps))
                 if self.station.settings.waveform_mode == "analog_av"
-                else (4 if mode.name == "AC16" else 2) * mode.gop_frames
+                else (6 if mode.name == "Q250" else 4 if mode.name == "AC16" else 2) * mode.gop_frames
             ),
         )
         self.status.setText(state.message)
@@ -1157,11 +1158,11 @@ class ReceivePanel(QWidget):
             video,
             fps=mode.fps,
             prebuffer_frames=mode.gop_frames,
-            boundary_blend_frames=0 if mode.name == "AC16" else 4,
+            boundary_blend_frames=0 if mode.name in {"AC16", "Q250"} else 4,
             max_queue_frames=(
                 mode.gop_frames + max(1, round(.2 * mode.fps))
                 if self.station.settings.waveform_mode == "analog_av"
-                else (4 if mode.name == "AC16" else 2) * mode.gop_frames
+                else (6 if mode.name == "Q250" else 4 if mode.name == "AC16" else 2) * mode.gop_frames
             ),
         )
         self.status.setText(state.message)

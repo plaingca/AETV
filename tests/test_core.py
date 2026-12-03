@@ -166,7 +166,11 @@ def test_aetv_modes_specs():
     assert AETV_MODES["V8"].height == 108
     assert AETV_MODES["V8"].fps == 6.0
     assert AETV_MODES["V8"].geometry.tx_bandpass[1] <= 3000.0
-    assert RELEASE_MODES == ("V8", "V9", "V7", "AC16")
+    assert RELEASE_MODES == ("V8", "V9", "V7", "AC16", "Q250")
+    assert AETV_MODES["Q250"].width == 512
+    assert AETV_MODES["Q250"].height == 288
+    assert AETV_MODES["Q250"].fps == 16.0
+    assert AETV_MODES["Q250"].latents_per_gop == 19056
 
 
 def test_v8_transmit_waveform_stays_inside_nominal_3khz_channel():
