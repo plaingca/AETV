@@ -131,12 +131,19 @@ def install_validation(window, app, config):
     )
     active = {
         "started": False,
+        "sent": False,
         "finished": False,
         "tx_done": None,
         "drain_gops": 0,
         "screenshot_gop": None,
     }
     window.rx._errorArrived.connect(state["errors"].append)
+
+    def record_tx_start(tx):
+        if tx.phase.value == "sending" and "tx_stream_started" not in state:
+            state["tx_stream_started"] = time.monotonic()
+
+    window.tx._stateArrived.connect(record_tx_start)
     cancel = threading.Event()
     sent, received = [], []
     original_show = window.rx.preview._show_frame
@@ -274,6 +281,15 @@ def install_validation(window, app, config):
             if not window.rx.start():
                 finish(window.rx.status.text())
                 return
+            return
+        if not active["sent"]:
+            # Listen opens the remote radio asynchronously. Start the timed
+            # source when RX has samples, including with a low-latency sender.
+            if mode.name == "Q250" and not window.rx.engine.health.get("captured_iq_samples"):
+                if state["errors"]:
+                    finish()
+                return
+            active["sent"] = True
             window.tx.send()
             return
         if not window.tx.transmitting() and window.tx.engine.state.phase.value in {

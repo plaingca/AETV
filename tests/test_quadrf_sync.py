@@ -55,6 +55,42 @@ def test_live_q250_recovers_a_short_burst_after_idle_searches():
     assert recovered[-3:] == [0, 1, 2]
 
 
+@pytest.mark.parametrize("offset", [-111500, -10000, 124000])
+def test_auto_correction_uses_nominal_rf_even_with_a_saved_manual_offset(monkeypatch, offset):
+    from contextlib import contextmanager
+    from threading import Event
+    from scipy import signal
+    from aetv import q250_live as live
+    from aetv.config import AETV_MODES
+    from aetv.sdr import IQPreview
+    from aetv.settings import StationSettings
+
+    rng = np.random.default_rng(32)
+    payload = rng.normal(size=(4, QUADRF_LATENTS_PER_GOP)).astype(np.float32)
+    burst = live.make_burst(payload, "QRF", 0.6, preroll=True)
+    raw = signal.resample_poly(burst, 4, 1)
+    raw *= np.exp(2j * np.pi * (live.RX_IF + offset) * np.arange(len(raw)) / live.RX_RATE)
+    if offset == -111500:
+        # A stationary line at nominal RF can dominate the nearby on-air guard.
+        raw += 0.5 * np.exp(2j * np.pi * live.RX_IF * np.arange(len(raw)) / live.RX_RATE)
+
+    @contextmanager
+    def hardware(settings, cancel):
+        yield (raw[None, i:i+32768] for i in range(0, len(raw), 32768)), live.RX_RATE, live.RX_IF
+
+    monkeypatch.setattr(live, "receive_iq", hardware)
+    cfg = StationSettings(mode="Q250", rx_source="pluto", sdr_rx_correction_hz=111000)
+    preview = IQPreview(live.RX_RATE, 5.8e9, AETV_MODES["Q250"])
+    results = []
+    live.capture_q250(cfg, Event(), results.append, preview, {})
+    assert [r.counter for r in results] == list(range(len(payload)))
+    assert all(r.callsign == "QRF" and abs(r.freq_offset - offset) < 30 for r in results)
+    for gop, expected in zip(results, payload):
+        actual, _ = live.demodulate_quadrf_rx(gop.iq)
+        assert np.corrcoef(actual, expected)[0, 1] > 0.97
+    assert preview.frequency_hz - preview.lo_hz == live.RX_IF
+
+
 def test_live_q250_recovers_verified_payload_before_a_late_lock(monkeypatch):
     from scipy import signal
     from aetv import q250_live
@@ -81,6 +117,61 @@ def test_live_q250_recovers_verified_payload_before_a_late_lock(monkeypatch):
     for gop, expected in zip(payload, latents):
         actual, _ = q250_live.demodulate_quadrf_rx(gop.iq)
         assert np.corrcoef(expected, actual)[0, 1] > 0.97
+
+
+def test_q250_radio_blocks_preserve_the_sample_clock_across_uneven_chunks():
+    from aetv.q250_live import RADIO_RATE, _radio_blocks
+    from scipy import signal
+
+    rng = np.random.default_rng(22)
+    iq = (rng.normal(size=3500) + 1j * rng.normal(size=3500)).astype(np.complex64)
+    offset = 350123.42
+    blocks = list(_radio_blocks(np.split(iq, [1, 27, 2050, 3125]), RADIO_RATE, offset, 1024))
+    actual = np.concatenate(blocks)
+    taps = 8 * signal.firwin(161, 1 / 8, window=("kaiser", 5))
+    expected = signal.upfirdn(taps, iq, up=8)[:len(iq) * 8]
+    expected *= np.exp(2j * np.pi * offset * np.arange(len(expected)) / RADIO_RATE)
+    assert all(len(block) == 1024 for block in blocks)
+    np.testing.assert_allclose(actual[:len(expected)], expected, atol=2e-6)
+    assert not np.any(actual[len(expected):])
+
+
+def test_open_ended_q250_keys_before_source_finishes_and_cancels_cleanly(monkeypatch):
+    from contextlib import contextmanager
+    from threading import Event
+    from types import SimpleNamespace
+    from aetv import q250_live as live
+    from aetv.settings import StationSettings
+
+    stopped, closed = Event(), Event()
+    power = SimpleNamespace(value="1")
+    writes = []
+
+    def frames():
+        try:
+            while not stopped.is_set():
+                yield np.ones(QUADRF_LATENTS_PER_GOP, np.float32)
+        finally:
+            closed.set()
+
+    def write(block):
+        assert power.value == "0" and not closed.is_set()
+        writes.append(len(block))
+        if len(writes) == 16:
+            stopped.set()
+
+    @contextmanager
+    def radio(settings, receive):
+        try:
+            control = SimpleNamespace(find_channel=lambda *_: SimpleNamespace(attrs={"powerdown": power}))
+            yield SimpleNamespace(tx=write, sample_rate=live.RADIO_RATE, tx_lo=5.8e9-live.RADIO_IF, _ctrl=control)
+        finally:
+            power.value = "1"
+
+    monkeypatch.setattr(live, "_pluto", radio)
+    settings = StationSettings(mode="Q250", tx_backend="pluto", sdr_frequency_mhz=5800)
+    assert not live.transmit_q250(frames(), settings, stopped, lambda _: None)
+    assert len(writes) == 16 and power.value == "1" and closed.is_set()
 
 
 def test_packaged_quadrf_receiver_acquires_four_channel_capture():

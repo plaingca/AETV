@@ -34,8 +34,9 @@ Select the same mode at both stations.
 
 ### Get on air with QuadRF and the H3 model
 
-Q250 uses the **QuadRF H3** video model. A QuadRF can transmit to a second
-QuadRF or to a PlutoSDR. The QuadRF receiver combines four antenna channels.
+Q250 uses the **QuadRF H3** video model. You can link two QuadRFs or stream
+between a QuadRF and a PlutoSDR in either direction. The QuadRF receiver
+combines four antenna channels.
 
 1. Open **File > Model Manager**, select **Q250**, and click **Download selected**.
    The checksum-verified FP16 ONNX bundle is about 5.6 GB.
@@ -44,9 +45,14 @@ QuadRF or to a PlutoSDR. The QuadRF receiver combines four antenna channels.
    under **Receive**. In **RF details**, enter the QuadRF
    address (usually `quadrf.local:55132`) or the Pluto URI (usually
    `ip:192.168.2.1`). With two QuadRFs, enter distinct TX and RX addresses.
-3. Set the same **RF center** on both ends and click **Listen** on the receiver.
-   On the transmitter, select **Radio** and **QuadRF** under **Transmit via**,
-   then send a clip. AETV encodes the clip before keying the transmitter.
+3. Set the same **RF center** on both ends, leave **Auto frequency correction**
+   enabled and click **Listen**. The waterfall covers 500 kHz and the receive
+   status shows the measured offset after lock.
+4. On the transmitter, select **Radio** and your device under **Transmit via**.
+   Select **Webcam** or **Screen** and press **Send** to stream new frames
+   while capture continues. **Length** sets the number of four-frame groups.
+   Select **Stream until cancelled** for an open-ended transmission, then
+   press **Cancel** to release the radio.
 
 On Windows, use the GPU package for DirectML inference. To check your GPU,
 run `.\AETV-Benchmark.exe --mode Q250 --device dml --warmup 2 --repeats 12`

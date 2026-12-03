@@ -63,8 +63,11 @@ and SoapySDR setup.
    video appears after Q250 timing and the transmitted callsign are verified.
 4. For transmit, select the **Radio** route and choose **QuadRF** or
    **PlutoSDR** under **Transmit via**. Enter the QuadRF TX address and gain
-   or the Pluto URI and gain, then apply. Q250 encodes the requested clip
-   before it keys the radio.
+   or the Pluto URI and gain, then apply. Press **Send** to start. Webcam
+   and screen video is encoded and sent four frames at a time. A short lead-in
+   using the first group gives the receiver time to acquire the signal.
+   Select **Stream until cancelled** for continuous webcam or screen video,
+   or set a **Length** in GOPs for a timed transmission.
 
 The two QuadRF address fields are independent. A QuadRF and a Pluto can be
 selected in either direction, or you can enter two different QuadRF addresses.
@@ -74,10 +77,12 @@ QuadRF use the radio's existing SoapySDRServer, usually at
 opening it in AETV. When using a Pluto for 5.8 GHz, its hardware and firmware
 must support that frequency.
 
-Q250 uses its guard pilot to acquire carrier offsets up to about 125 kHz
-and track drift during a burst. The manual RX correction in **RF details**
-shifts the center of that search by up to ±125 kHz in Q250 mode. The
-appropriate correction depends on the two radios' oscillators. I/Q capture runs
+With **Auto frequency correction** on, Q250 searches ±125 kHz around the
+selected RF center, verifies the callsign and counters, and tracks the pilot
+as the radios drift. The receive status shows the measured offset in kHz.
+The 500 kHz waterfall stays centered on the selected RF frequency, so you can
+see the signal shift when you swap radios. Turn automatic correction off to
+center the search on a manual offset. I/Q capture runs
 independently of demodulation for both radios. Both receivers sample at 1.024 MS/s.
 QuadRF sends the four antenna channels in larger TCP records, and Pluto uses
 buffered IIO transfers over USB.

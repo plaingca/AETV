@@ -17,6 +17,7 @@ import wave
 from dataclasses import dataclass
 from collections import deque
 from enum import Enum
+from itertools import count
 from pathlib import Path
 
 import numpy as np
@@ -418,7 +419,7 @@ class TxEngine:
         self.state = TxState()
         self.last_wav: np.ndarray | None = None
         self.last_frames: np.ndarray | None = None
-        self.gop_timings: list[dict] = []
+        self.gop_timings: list[dict] | deque[dict] = []
         self.sdr_health = {}
 
     def cancel(self) -> None:
@@ -486,7 +487,7 @@ class TxEngine:
                 self.station.log(f"Prepared clip is ready but could not be cached: {error}")
         return prepared
 
-    def transmit(self, source: str | ScreenCaptureSpec | PreparedClip) -> bool:
+    def transmit(self, source: str | ScreenCaptureSpec | PreparedClip, *, continuous: bool = False) -> bool:
         self._cancel.clear()
         self.gop_timings = []
         self.sdr_health = {}
@@ -500,6 +501,12 @@ class TxEngine:
         try:
             codec = self.station.require_codec()
             n_gops = settings.gops
+            if continuous:
+                if codec.mode.name != "Q250" or not (isinstance(source, ScreenCaptureSpec) or
+                        isinstance(source, str) and source.lower() in {"webcam", "cam", "camera"}):
+                    raise ValueError("Continuous transmission needs a Q250 webcam or screen source")
+                n_gops = None
+                self.gop_timings = deque(maxlen=300)
             if codec.mode.name == "Q250":
                 with self.station.codec_lock:
                     codec.reset_tx_state()
@@ -516,11 +523,12 @@ class TxEngine:
                     for index, latent in enumerate(source.latents):
                         if self._cancel.is_set():
                             return
-                        self._set(
-                            TxPhase.MODULATING,
-                            index / max(1, n_gops),
-                            f"prepared GOP {index + 1}/{n_gops}",
-                        )
+                        if codec.mode.name != "Q250":
+                            self._set(
+                                TxPhase.MODULATING,
+                                index / max(1, n_gops),
+                                f"prepared GOP {index + 1}/{n_gops}",
+                            )
                         yield latent
 
                 encoded_gops = prepared_gops()
@@ -554,11 +562,12 @@ class TxEngine:
                             if self.state.phase in {TxPhase.KEYING, TxPhase.SENDING}
                             else TxPhase.ENCODING
                         )
-                        self._set(
-                            phase,
-                            index / max(1, n_gops),
-                            f"encoding GOP {index + 1}/{n_gops}",
-                        )
+                        if codec.mode.name != "Q250":
+                            self._set(
+                                phase,
+                                index / max(1, n_gops),
+                                f"encoding GOP {index + 1}/{n_gops}",
+                            )
                         start = index * codec.mode.gop_frames
                         with self.station.codec_lock:
                             encode_started = time.perf_counter()
@@ -577,7 +586,7 @@ class TxEngine:
                 encoded_gops = encoded_gops()
 
             if codec.mode.name == "Q250":
-                return self._q250_send(encoded_gops)
+                return self._q250_send(encoded_gops, n_gops)
 
             chunks = modulate_continuous_chunks(
                 encoded_gops,
@@ -728,8 +737,8 @@ class TxEngine:
             self._set(TxPhase.FAILED, self.state.progress, str(error))
             return False
 
-    def _q250_send(self, encoded_gops) -> bool:
-        from .q250_live import make_burst, transmit_q250
+    def _q250_send(self, encoded_gops, n_gops) -> bool:
+        from .q250_live import transmit_q250
 
         settings = self.station.settings
         if settings.tx_channel_profile != "radio":
@@ -737,19 +746,15 @@ class TxEngine:
         problems = settings.validate(receive=False)
         if problems:
             raise ValueError(problems[0])
-        latents = list(encoded_gops)
-        if self._cancel.is_set() or not latents:
-            self._set(TxPhase.CANCELLED, self.state.progress, "cancelled")
-            return False
-        # A receiver needs three complete pilot-timed GOPs for acquisition.
-        # Extend very short clips with their final GOP to carry that preamble.
-        latents.extend([latents[-1]] * max(0, 3 - len(latents)))
-        burst = make_burst(latents, settings.callsign, settings.tx_level, preroll=True)
         label = "QuadRF" if settings.tx_backend == "quadrf" else "Pluto"
-        complete = transmit_q250(
-            burst, settings, self._cancel,
-            lambda progress: self._set(TxPhase.SENDING, progress, f"{label} transmitting Q250"),
-        )
+        duration = (max(3, n_gops) + 4) * 0.25 + 0.3125 if n_gops else None
+
+        def report(seconds):
+            self._set(TxPhase.SENDING, min(1, seconds / duration) if duration else 0,
+                      f"{label} transmitting Q250 · {seconds:.1f} s")
+
+        self._set(TxPhase.CAPTURING, 0, "Preparing Q250 stream")
+        complete = transmit_q250(encoded_gops, settings, self._cancel, report)
         self._set(TxPhase.DONE if complete else TxPhase.CANCELLED,
                   1.0 if complete else self.state.progress,
                   f"{label} off · {'sent' if complete else 'cancelled'}")
@@ -1331,7 +1336,7 @@ class TxEngine:
         self._set(TxPhase.DONE, 1.0, done)
         return True
 
-    def _live_webcam_gops(self, codec, n_gops: int):
+    def _live_webcam_gops(self, codec, n_gops: int | None):
         """Capture, encode, and yield camera GOPs while the prior GOP transmits."""
         mode = codec.mode
         if self._camera_frames is None:
@@ -1345,13 +1350,18 @@ class TxEngine:
                 should_stop=self._cancel.is_set,
             )
         try:
-            for index in range(n_gops):
+            for index in count() if n_gops is None else range(n_gops):
                 capture_started = time.perf_counter()
                 frames = []
                 for _ in range(mode.gop_frames):
                     if self._cancel.is_set():
                         return
-                    frames.append(next(camera_frames))
+                    frame = next(camera_frames, None)
+                    if frame is None:
+                        if self._cancel.is_set():
+                            return
+                        raise RuntimeError("Webcam stopped supplying frames")
+                    frames.append(frame)
                 gop = np.stack(frames, axis=0)
                 self.last_frames = gop
                 self._on_preview(gop)
@@ -1360,11 +1370,12 @@ class TxEngine:
                     if self.state.phase in {TxPhase.KEYING, TxPhase.SENDING}
                     else TxPhase.CAPTURING
                 )
-                self._set(
-                    phase,
-                    index / max(1, n_gops),
-                    f"live GOP {index + 1}/{n_gops}: encoding",
-                )
+                if self.station.settings.mode != "Q250":
+                    self._set(
+                        phase,
+                        index / max(1, n_gops),
+                        f"live GOP {index + 1}/{n_gops}: encoding",
+                    )
                 with self.station.codec_lock:
                     encode_started = time.perf_counter()
                     latent = codec.encode_gop(gop)
@@ -1386,7 +1397,7 @@ class TxEngine:
     def _live_switching_gops(
         self,
         codec,
-        n_gops: int,
+        n_gops: int | None,
         initial: str | ScreenCaptureSpec,
     ):
         """Capture live GOPs while allowing webcam/screen changes between GOPs."""
@@ -1396,7 +1407,7 @@ class TxEngine:
         screen_spec = None
         screen_bootstrap = False
         try:
-            for index in range(n_gops):
+            for index in count() if n_gops is None else range(n_gops):
                 selected = self._live_source() if self._live_source is not None else initial
                 if not isinstance(selected, ScreenCaptureSpec) and str(selected).lower() not in {
                     "webcam", "cam", "camera"
@@ -1442,17 +1453,23 @@ class TxEngine:
                     for _ in range(mode.gop_frames):
                         if self._cancel.is_set():
                             return
-                        frames.append(next(source_frames))
+                        frame = next(source_frames, None)
+                        if frame is None:
+                            if self._cancel.is_set():
+                                return
+                            raise RuntimeError(f"{source_label} stopped supplying frames")
+                        frames.append(frame)
                 gop = np.stack(frames, axis=0)
                 self.last_frames = gop
                 self._on_preview(gop)
-                self._set(
-                    TxPhase.SENDING
-                    if self.state.phase in {TxPhase.KEYING, TxPhase.SENDING}
-                    else TxPhase.CAPTURING,
-                    index / max(1, n_gops),
-                    f"{source_label} GOP {index + 1}/{n_gops}: encoding",
-                )
+                if self.station.settings.mode != "Q250":
+                    self._set(
+                        TxPhase.SENDING
+                        if self.state.phase in {TxPhase.KEYING, TxPhase.SENDING}
+                        else TxPhase.CAPTURING,
+                        index / max(1, n_gops),
+                        f"{source_label} GOP {index + 1}/{n_gops}: encoding",
+                    )
                 with self.station.codec_lock:
                     encode_started = time.perf_counter()
                     latent = codec.encode_gop(gop)
@@ -1473,11 +1490,11 @@ class TxEngine:
             if screen_frames is not None:
                 screen_frames.close()
 
-    def _live_screen_gops(self, codec, n_gops: int, spec: ScreenCaptureSpec):
+    def _live_screen_gops(self, codec, n_gops: int | None, spec: ScreenCaptureSpec):
         """Capture and encode desktop GOPs incrementally like a webcam."""
         mode = codec.mode
         frames = iter_screen_capture(mode, spec)
-        for index in range(n_gops):
+        for index in count() if n_gops is None else range(n_gops):
             started = time.perf_counter()
             gop_frames = []
             for _ in range(mode.gop_frames):
@@ -1487,11 +1504,12 @@ class TxEngine:
             gop = np.stack(gop_frames, axis=0)
             self.last_frames = gop
             self._on_preview(gop)
-            self._set(
-                TxPhase.CAPTURING,
-                index / max(1, n_gops),
-                f"screen GOP {index + 1}/{n_gops}: encoding",
-            )
+            if self.station.settings.mode != "Q250":
+                self._set(
+                    TxPhase.CAPTURING,
+                    index / max(1, n_gops),
+                    f"screen GOP {index + 1}/{n_gops}: encoding",
+                )
             with self.station.codec_lock:
                 encode_started = time.perf_counter()
                 latent = codec.encode_gop(gop)
@@ -1758,7 +1776,7 @@ class RxEngine:
 
     def _start_q250(self, codec) -> None:
         from dataclasses import replace
-        from .q250_live import BASE_RATE, capture_q250, demodulate_quadrf_rx
+        from .q250_live import RX_IF, RX_RATE, capture_q250, demodulate_quadrf_rx
         from .sdr import IQPreview
 
         settings = replace(self.station.settings)
@@ -1766,8 +1784,8 @@ class RxEngine:
         # sweep together. Allow that verified batch through to the decoder.
         pending = queue.Queue(maxsize=16)
         self.health["decode_queue_drops"] = 0
-        preview = IQPreview(BASE_RATE, settings.sdr_frequency_mhz * 1e6, codec.mode)
-        preview.lo_hz = preview.frequency_hz
+        preview = IQPreview(RX_RATE, settings.sdr_frequency_mhz * 1e6, codec.mode)
+        preview.lo_hz = preview.frequency_hz - RX_IF
         self._on_ring(preview)
         self.state = RxState(listening=True, source=settings.rx_source, message="Listening for Q250 I/Q")
         self._on_state(self.state)
@@ -2187,6 +2205,8 @@ class RxEngine:
     def _update_from_result(self, result, decoded) -> None:
         identity = f"de {result.callsign}" if result.callsign else "beacon acquiring"
         diagnostics = ""
+        if self.station.settings.mode == "Q250":
+            diagnostics = f"  offset {result.freq_offset / 1000:+.1f} kHz"
         if self.station.settings.rx_source == "soundcard":
             diagnostics = (
                 f"  EVM {result.pilot_evm_pct:.1f}%"

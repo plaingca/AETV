@@ -177,7 +177,8 @@ class Waterfall(QWidget):
             amplitudes = np.abs(np.fft.fftshift(np.fft.fft(samples * window))) / window.sum()
             mag = 20 * np.log10(np.maximum(amplitudes, 1e-12))
             freqs = np.fft.fftshift(np.fft.fftfreq(len(samples), 1 / ring.fs)) + ring.lo_hz - ring.frequency_hz
-            selected = abs(freqs) <= 48000
+            span_hz = ring.display_span_hz
+            selected = abs(freqs) <= span_hz / 2
             mag, freqs = mag[selected], freqs[selected]
             usable = mag
             low, high = -ring.bandwidth_hz/2, ring.bandwidth_hz/2
@@ -192,7 +193,8 @@ class Waterfall(QWidget):
         # Scale from the useful modem passband. The robust percentiles keep
         # Flex AGC noise dark while allowing carriers to reach the highlights.
         in_band = mag[(freqs >= low) & (freqs <= high)]
-        target_floor, target_ceiling = automatic_levels(in_band if in_band.size else usable)
+        wide_rf = rf and span_hz > 96_000
+        target_floor, target_ceiling = automatic_levels(usable if wide_rf or not in_band.size else in_band)
         if self._display_floor is None or self._display_ceiling is None:
             self._display_floor, self._display_ceiling = target_floor, target_ceiling
         else:
@@ -204,9 +206,10 @@ class Waterfall(QWidget):
         span = max(self._display_ceiling - self._display_floor, MIN_DISPLAY_RANGE_DB)
         norm = np.clip((row - self._display_floor) / span, 0.0, 1.0)
         norm = np.power(norm, 1.35)  # reserve yellow/white for actual signals
-        pixel_freqs = np.linspace(-48000, 48000, row.size) if rf else np.linspace(0.0, self._fs / 2.0, row.size)
+        pixel_freqs = np.linspace(freqs[0], freqs[-1], row.size)
         outside = (pixel_freqs < low) | (pixel_freqs > high)
-        norm[outside] *= 0.45
+        if not wide_rf:
+            norm[outside] *= 0.45
         colors = COLORMAP[np.rint(norm * 255).astype(np.uint8)]
         shifted = QImage(self._image.size(), QImage.Format.Format_RGB32)
         shifted.setDevicePixelRatio(self._image.devicePixelRatio())
@@ -244,12 +247,18 @@ class Waterfall(QWidget):
 
     def _draw_band_markers(self, painter: QPainter) -> None:
         if hasattr(self._ring, "frequency_hz"):
-            for offset in (-40000, -20000, 0, 20000, 40000):
-                x = int((offset + 48000) / 96000 * (self.width()-12))
+            span = self._ring.display_span_hz
+            step = 100_000 if span == 500_000 else 20_000
+            for offset in range(-2 * step, 2 * step + 1, step):
+                x = int((offset / span + 0.5) * (self.width()-12))
                 painter.setPen(QPen(QColor(255, 255, 255, 80), 1, Qt.PenStyle.DotLine))
                 painter.drawLine(x, 0, x, self.height())
                 painter.setPen(QColor(230, 230, 230))
-                painter.drawText(x + 3, 15, f"{(self._ring.frequency_hz+offset)/1e6:.3f} MHz")
+                label = f"{(self._ring.frequency_hz+offset)/1e6:.3f} MHz"
+                text_width = painter.fontMetrics().horizontalAdvance(label)
+                plot_width = self.width() - 12
+                if offset == 0 or plot_width * step / span >= text_width + 5:
+                    painter.drawText(min(x + 3, plot_width - text_width), 15, label)
             return
         width = self.width()
         meter_w = 12

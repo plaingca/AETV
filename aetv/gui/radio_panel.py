@@ -56,13 +56,13 @@ class RadioPanel(QWidget):
         self.tx_gain.setObjectName("plutoTxGain")
         self.rx_gain.setObjectName("sdrRxGain")
         self.rx_label = QLabel("RX gain")
-        self.auto_correct = QCheckBox("Auto frequency correction (AC16)")
+        self.auto_correct = QCheckBox("Auto frequency correction (AC16 / Q250)")
         self.correction = QDoubleSpinBox()
         self.correction.setDecimals(0)
         self.correction.setSingleStep(50)
         self.correction.setSuffix(" Hz")
         self.correction.setToolTip(
-            "Q250: center the carrier search on this offset. AC16: manual offset when auto correction is disabled."
+            "With automatic correction off, set the receiver offset in Hz. Q250 tracks residual drift."
         )
         self.apply = QPushButton("Apply RF settings")
         self.apply.setObjectName("applyRadioSettings")
@@ -126,6 +126,7 @@ class RadioPanel(QWidget):
                 grid.addWidget(widget, row, column, 1, span)
             self.quadrf_controls[direction] = controls
         self.backend.currentIndexChanged.connect(self._visibility)
+        self.auto_correct.toggled.connect(self._visibility)
         self.sync(settings)
 
     def _toggle_details(self, visible):
@@ -223,7 +224,7 @@ class RadioPanel(QWidget):
             "VOX and RTS/DTR control PTT only; tune those radios manually."
         )
         self.auto_correct.setEnabled(direct_rx)
-        self.correction.setEnabled(direct_rx)
+        self.correction.setEnabled(direct_rx and not self.auto_correct.isChecked())
 
     def _apply(self):
         values = dict(
