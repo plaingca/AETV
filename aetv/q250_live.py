@@ -29,7 +29,10 @@ BASE_RATE = 2 * QUADRF_FS
 RADIO_RATE = 8 * QUADRF_FS
 RADIO_IF = 350_000
 RX_RATE = 4 * QUADRF_FS
-RX_IF = 180_000
+# Keep the receiver DC notch below the entire AFC search window, including
+# the lower video carriers at -125 kHz error. At this IF the upper guard
+# pilot at +125 kHz error still has 21 kHz of margin below Nyquist.
+RX_IF = RX_RATE // 4
 PLUTO_RX_DMA_BUFFERS = 32
 PILOT_HZ = 110_000
 _GOP = 2 * QUADRF_GOP_SAMPLES
@@ -420,13 +423,20 @@ def receive_iq(settings, cancel):
         return
     frequency = round(settings.sdr_frequency_mhz * 1e6)
     with QuadRF(settings.quadrf_rx_host) as radio:
-        with radio.configured(RX, frequency - RX_IF, RX_RATE, settings.quadrf_rx_gain) as rate:
+        tune = _quadrf_lo(frequency, RX_IF)
+        with radio.configured(RX, tune, RX_RATE, settings.quadrf_rx_gain) as rate:
             offset = frequency - radio.get("Frequency", RX)
             with radio.stream(RX, (0, 1, 2, 3)) as (handle, mtu):
                 def read(stop):
                     return _batch_iq(radio.receive(handle, mtu, stop))
                 with _buffer_iq(read, cancel, "quadrf", 192) as blocks:
                     yield blocks, rate, offset
+
+
+def _quadrf_lo(frequency, offset):
+    # The remote driver reads both LOs from status fields in 0.01 MHz units.
+    # Tune on that grid and implement the exact remainder in digital IQ.
+    return round((frequency - offset) / 10_000) * 10_000
 
 
 def _pluto_blocks(radio, stop):
@@ -671,7 +681,8 @@ def transmit_q250(latents, settings, cancel, progress):
             radio = stack.enter_context(QuadRF(settings.quadrf_tx_host))
             if radio.setting(TX, "enable") != "false":
                 raise RuntimeError("QuadRF TX is already enabled")
-            rate = stack.enter_context(radio.configured(TX, frequency - RADIO_IF, RADIO_RATE, settings.quadrf_tx_gain))
+            tune = _quadrf_lo(frequency, RADIO_IF)
+            rate = stack.enter_context(radio.configured(TX, tune, RADIO_RATE, settings.quadrf_tx_gain))
             offset, size = frequency - radio.get("Frequency", TX), 32768
 
         chunks = producer.enter_context(_tx_chunks(latents, settings, cancel))

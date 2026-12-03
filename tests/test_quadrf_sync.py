@@ -85,10 +85,41 @@ def test_auto_correction_uses_nominal_rf_even_with_a_saved_manual_offset(monkeyp
     live.capture_q250(cfg, Event(), results.append, preview, {})
     assert [r.counter for r in results] == list(range(len(payload)))
     assert all(r.callsign == "QRF" and abs(r.freq_offset - offset) < 30 for r in results)
+    assert preview.frequency_hz - preview.lo_hz == live.RX_IF
     for gop, expected in zip(results, payload):
         actual, _ = live.demodulate_quadrf_rx(gop.iq)
         assert np.corrcoef(actual, expected)[0, 1] > 0.97
-    assert preview.frequency_hz - preview.lo_hz == live.RX_IF
+
+
+def test_q250_receive_tuning_keeps_dc_outside_the_waterfall_and_video_band():
+    from aetv.config import AETV_MODES
+    from aetv.q250_live import PILOT_HZ, RX_IF, RX_RATE
+    from aetv.sdr import IQPreview
+    from aetv.settings import StationSettings
+
+    preview = IQPreview(RX_RATE, 5.8e9, AETV_MODES["Q250"])
+    correction = StationSettings(mode="Q250").rx_correction_limit_hz
+    assert RX_IF - correction - 96000 > 20000
+    assert RX_IF + correction + PILOT_HZ < RX_RATE / 2
+    assert preview.display_span_hz / 2 < min(RX_IF, RX_RATE / 2 - RX_IF)
+
+
+def test_q250_tx_places_video_at_requested_rf_away_from_transmitter_dc():
+    from aetv import q250_live as live
+
+    rf = 5_800_123_000
+    lo = live._quadrf_lo(rf, live.RADIO_IF)
+    shift = rf - lo
+    assert lo % 10000 == 0 and abs(shift - live.RADIO_IF) <= 5000
+    rng = np.random.default_rng(43)
+    latent = rng.normal(size=(1, QUADRF_LATENTS_PER_GOP)).astype(np.float32)
+    iq = live.make_burst(latent, "QRF", 0.7)
+    samples = np.concatenate(list(live._radio_blocks([iq], live.RADIO_RATE, shift, 32768)))
+    segment = samples[200000:200000+65536]
+    power = abs(np.fft.fft(segment * np.hanning(len(segment))))**2
+    hz = np.fft.fftfreq(len(segment), 1 / live.RADIO_RATE)
+    assert abs(lo + hz[np.argmax(power)] - (rf + live.PILOT_HZ)) < 40
+    assert power[abs(hz) < 8000].mean() < 1e-5 * power[abs(hz - shift) < 96000].mean()
 
 
 def test_live_q250_recovers_verified_payload_before_a_late_lock(monkeypatch):
