@@ -1762,7 +1762,9 @@ class RxEngine:
         from .sdr import IQPreview
 
         settings = replace(self.station.settings)
-        pending = queue.Queue(maxsize=8)
+        # A late first lock can release the retained history and the current
+        # sweep together. Allow that verified batch through to the decoder.
+        pending = queue.Queue(maxsize=16)
         self.health["decode_queue_drops"] = 0
         preview = IQPreview(BASE_RATE, settings.sdr_frequency_mhz * 1e6, codec.mode)
         preview.lo_hz = preview.frequency_hz

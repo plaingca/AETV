@@ -631,6 +631,7 @@ class AETVCodec:
         use_trt = False
         if optimized is not None:
             self._encoder_session, self._decoder_session, self._run_options = optimized
+            options = self._encoder_session.get_session_options()
             self.runtime_notice = "DirectML Q250 is using the optimized FP16 graphs."
         elif use_dml and mode_name == "AC16":
             from .runtime_validation import qualified_directml_sessions

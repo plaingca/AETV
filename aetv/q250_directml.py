@@ -172,6 +172,10 @@ def create_sessions(ort, encoder_path: Path, decoder_path: Path, decoder_model, 
     options = ort.SessionOptions()
     options.enable_mem_pattern = False
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    # The large operators run on the GPU. Leave host cores available to the
+    # four-channel radio receiver, especially when TX and RX run together.
+    options.intra_op_num_threads = 1
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     options.add_session_config_entry("ep.dml.enable_graph_capture", "1")
     options.add_session_config_entry("session.model_external_initializers_file_folder_path", str(decoder_path.parent))
     # ORT 1.23 builds the fixed-shape DML partitions under this session option.

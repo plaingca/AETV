@@ -55,6 +55,34 @@ def test_live_q250_recovers_a_short_burst_after_idle_searches():
     assert recovered[-3:] == [0, 1, 2]
 
 
+def test_live_q250_recovers_verified_payload_before_a_late_lock(monkeypatch):
+    from scipy import signal
+    from aetv import q250_live
+
+    rng = np.random.default_rng(44)
+    latents = rng.standard_normal((12, QUADRF_LATENTS_PER_GOP), dtype=np.float32)
+    iq = signal.resample_poly(q250_live.make_burst(latents, "QRF", 0.6, preroll=True), 2, 1)
+    seconds = np.arange(len(iq)) / q250_live.BASE_RATE
+    iq *= np.exp(2j * np.pi * (2500 * seconds + 175 * seconds**2)).astype(np.complex64)
+    receiver = q250_live.LiveQ250(1)
+    acquire = q250_live.acquire_quadrf_timing
+
+    def delayed_lock(*args):
+        if start < 3 * q250_live.BASE_RATE:
+            raise QuadRFLockError("timing not yet verified")
+        return acquire(*args)
+
+    monkeypatch.setattr(q250_live, "acquire_quadrf_timing", delayed_lock)
+    recovered = []
+    for start in range(0, len(iq), 32768):
+        recovered.extend(receiver.feed(iq[None, start:start + 32768]))
+    payload = [gop for gop in recovered if gop.counter < len(latents)]
+    assert [gop.counter for gop in payload] == list(range(len(latents)))
+    for gop, expected in zip(payload, latents):
+        actual, _ = q250_live.demodulate_quadrf_rx(gop.iq)
+        assert np.corrcoef(expected, actual)[0, 1] > 0.97
+
+
 def test_packaged_quadrf_receiver_acquires_four_channel_capture():
     from aetv.quadrf_smoke import quadrf_receive_smoke
 

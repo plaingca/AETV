@@ -79,6 +79,7 @@ class LiveQ250:
     """Acquire three pilot-timed GOPs, corroborate counters, then track each GOP."""
     def __init__(self, channels):
         self.buffer = np.empty((channels, 0), np.complex64)
+        self.history = np.empty((channels, 0), np.complex64)
         self.next = None
         self.step = float(_GOP)
         self.cfo = 0.
@@ -97,6 +98,19 @@ class LiveQ250:
         if any(b["counter"] == counter and b["callsign"] == callsign for b in beacons):
             timing = window.max() / max(1e-12, np.median(metric))
             return start, fitted, timing
+        return None
+
+    def _track_gop(self, window, center, step, counter, callsign, cfo):
+        # The guard can drift between GOPs on independent 5.8 GHz PLLs.
+        # Accept a local carrier update only with the expected counter and call.
+        offsets = _guard_offsets(window, cfo, 1800, 1)
+        drift = [(offset + cfo) / 2 for offset in offsets]
+        for offset in dict.fromkeys((*drift, cfo)):
+            shifted = _mix(window, offset, BASE_RATE)
+            for corrected in (_pilot_correct(shifted, BASE_RATE), shifted):
+                verified = self._verified_gop(corrected, center, step, counter, callsign)
+                if verified is not None:
+                    return (*verified, offset)
         return None
 
     def _search(self):
@@ -127,26 +141,37 @@ class LiveQ250:
                         continue
                     self.next, self.step, self.cfo = start + 3 * step, step, offset
                     self.callsign, self.counter, self.misses = call, (count + 3) & MAX_FRAME_COUNTER, 0
-                    acquired = [self._result(gops[index], count + index, timing[index]) for index in range(3)]
+                    acquired = [self._result(gops[index], count + index, timing[index], offset) for index in range(3)]
                     # Lock can be established on a later trio even when
                     # preceding GOPs are still in the acquisition buffer.
                     earlier = []
-                    for index in range(1, int(start // step) + 1):
-                        center = round(start - index * step)
+                    past, first_sample = data, start
+                    if self.history.size:
+                        # Preserve samples discarded between idle sweeps. Only
+                        # mix/filter this older IQ after a callsign is verified.
+                        past = np.concatenate((self.history, data[:, :math.ceil(start + 64)]), axis=-1)
+                        first_sample += self.history.shape[-1]
+                        self.history = data[:, :0].copy()
+                    prior_start, prior_cfo = first_sample, offset
+                    for index in range(1, int(first_sample // step) + 1):
+                        center = round(prior_start - step)
+                        if center < 0:
+                            break
                         lo = max(0, center - 64)
                         hi = math.ceil(center + step + 64)
                         counter = (count - index) & MAX_FRAME_COUNTER
-                        verified = self._verified_gop(adjusted[:, lo:hi], center - lo, step, counter, call)
+                        verified = self._track_gop(past[:, lo:hi], center - lo, step, counter, call, prior_cfo)
                         if verified is None:
                             break
-                        _, fitted, score = verified
-                        earlier.append(self._result(fitted, counter, score))
+                        local_start, fitted, score, prior_cfo = verified
+                        prior_start = lo + local_start
+                        earlier.append(self._result(fitted, counter, score, prior_cfo))
                     return earlier[::-1] + acquired
         return []
 
-    def _result(self, iq, counter, timing):
+    def _result(self, iq, counter, timing, cfo):
         return ReceivedGop(
-            iq, self.callsign, counter & MAX_FRAME_COUNTER, self.cfo, float(timing),
+            iq, self.callsign, counter & MAX_FRAME_COUNTER, cfo, float(timing),
             1e6 * (self.step / _GOP - 1), estimate_quadrf_inband_snr(iq[None]),
         )
 
@@ -158,7 +183,11 @@ class LiveQ250:
                 return acquired
             acquired.extend(self._search())
             if self.next is None:
-                self.buffer = self.buffer[:, -5 * _GOP:].copy()
+                discard = max(0, self.buffer.shape[-1] - 5 * _GOP)
+                if discard:
+                    past = np.concatenate((self.history, self.buffer[:, :discard]), axis=-1)
+                    self.history = past[:, -6 * _GOP:].copy()
+                    self.buffer = self.buffer[:, discard:].copy()
                 # Each sweep covers four GOPs. Advance three on a miss so
                 # narrowband spurs on an idle receiver don't trigger four
                 # expensive sweeps per second and exhaust the live IQ queue.
@@ -169,25 +198,13 @@ class LiveQ250:
             lo = max(0, round(self.next) - 64)
             hi = math.ceil(self.next + self.step + 64)
             windowed = self.buffer[:, lo:hi]
-            # The guard tone can drift after acquisition, particularly
-            # between two independent PLLs at 5.8 GHz. Track it within the
-            # lock's neighborhood and accept an update only on a valid GOP.
-            offsets = _guard_offsets(windowed, self.cfo, 1800, 1)
-            drift = [(offset + self.cfo) / 2 for offset in offsets]
             center = round(self.next) - lo
             candidate = None
-            for offset in dict.fromkeys((*drift, self.cfo)):
-                shifted = _mix(windowed, offset, BASE_RATE)
-                for corrected in (_pilot_correct(shifted, BASE_RATE), shifted):
-                    verified = self._verified_gop(corrected, center, self.step, self.counter, self.callsign)
-                    if verified is not None:
-                        start, iq, timing = verified
-                        self.cfo = offset
-                        candidate = self._result(iq, self.counter, timing)
-                        self.next += 0.4 * (lo + start - self.next)
-                        break
-                if candidate is not None:
-                    break
+            verified = self._track_gop(windowed, center, self.step, self.counter, self.callsign, self.cfo)
+            if verified is not None:
+                start, iq, timing, self.cfo = verified
+                candidate = self._result(iq, self.counter, timing, self.cfo)
+                self.next += 0.4 * (lo + start - self.next)
             self.next += self.step
             self.counter = (self.counter + 1) & MAX_FRAME_COUNTER
             if candidate is None:

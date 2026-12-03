@@ -82,7 +82,7 @@ independently of demodulation for both radios. Both receivers sample at 1.024 MS
 QuadRF sends the four antenna channels in larger TCP records, and Pluto uses
 buffered IIO transfers over USB.
 
-Live receive keeps up to eight verified GOPs waiting for inference and discards
+Live receive keeps up to sixteen verified GOPs waiting for inference and discards
 older queued GOPs if decoding falls behind. Decoder state restarts when the
 counter sequence breaks. Q250 transmission through QuadRF uses its first TX
 antenna.
