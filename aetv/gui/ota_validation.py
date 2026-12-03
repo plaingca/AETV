@@ -36,6 +36,7 @@ def load_validation(path):
         tx_backend=config.get("transmitter", "pluto"),
         rx_source=config.get("receiver", "rtlsdr"),
         gops=gops,
+        tx_level=float(config.get("tx_level", StationSettings.tx_level)),
         torch_device=config.get("device", "cpu"),
         pluto_uri=config.get("pluto_uri", "ip:192.168.2.1"),
         quadrf_tx_host=config.get("quadrf_tx_host", "quadrf.local"),
@@ -102,6 +103,7 @@ def install_validation(window, app, config):
             for key in (
                 "rx_source",
                 "tx_backend",
+                "tx_level",
                 "sdr_frequency_mhz",
                 "pluto_uri",
                 "quadrf_rx_host",

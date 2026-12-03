@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import errno
 import math
 from queue import Empty, Full, Queue
 import threading
@@ -26,6 +27,9 @@ BASE_RATE = 2 * QUADRF_FS
 RADIO_RATE = 8 * QUADRF_FS
 QUADRF_RX_RATE = RADIO_RATE
 RADIO_IF = 350_000
+PLUTO_RX_RATE = 4 * QUADRF_FS
+PLUTO_RX_IF = 180_000
+PLUTO_RX_DMA_BUFFERS = 32
 PILOT_HZ = 110_000
 _GOP = 2 * QUADRF_GOP_SAMPLES
 _PREROLL_GOPS = 4
@@ -51,6 +55,26 @@ def _gop(iq, first, step):
     return combine_quadrf_channels(fitted.astype(np.complex64))
 
 
+def _guard_offsets(iq, center, radius, limit):
+    segment = iq[:, -65536:]
+    power = np.sum(np.abs(fft.fft(segment * np.hanning(segment.shape[-1]), axis=-1))**2, axis=0)
+    offsets = fft.fftfreq(segment.shape[-1], 1 / BASE_RATE) - PILOT_HZ
+    candidates = np.flatnonzero((np.abs(offsets - center) <= radius) & (np.abs(offsets + PILOT_HZ) >= 3500))
+    if not len(candidates):
+        return []
+    floor = max(1e-12, np.median(power[candidates]))
+    found = []
+    for peak in candidates[np.argsort(power[candidates])[::-1]]:
+        if power[peak] < 15 * floor:
+            break
+        offset = float(offsets[peak])
+        if all(abs(offset - prior) > 1400 for prior in found):
+            found.append(offset)
+        if len(found) == limit:
+            break
+    return found
+
+
 class LiveQ250:
     """Acquire three pilot-timed GOPs, corroborate counters, then track each GOP."""
     def __init__(self, channels):
@@ -61,23 +85,23 @@ class LiveQ250:
         self.callsign = ""
         self.counter = 0
         self.misses = 0
+        self.search_after = 4 * _GOP
+
+    def _verified_gop(self, iq, center, step, counter, callsign):
+        metric = quadrf_timing_metric(iq[:, :32768:2])
+        low = max(0, center // 2 - 24)
+        window = metric[low:center // 2 + 25]
+        start = 2 * (low + int(np.argmax(window)))
+        fitted = _gop(iq, start, step)
+        beacons = decode_quadrf_beacons(fitted[None], diversity=True, counter_offset=counter)
+        if any(b["counter"] == counter and b["callsign"] == callsign for b in beacons):
+            timing = window.max() / max(1e-12, np.median(metric))
+            return start, fitted, timing
+        return None
 
     def _search(self):
         data = self.buffer
-        segment = data[:, -65536:]
-        power = np.sum(np.abs(fft.fft(segment * np.hanning(segment.shape[-1]), axis=-1))**2, axis=0)
-        freqs = fft.fftfreq(segment.shape[-1], 1 / BASE_RATE)
-        candidates = np.flatnonzero((np.abs(freqs - PILOT_HZ) <= 125_000) & (np.abs(freqs) >= 3500))
-        floor = max(1e-12, np.median(power[candidates]))
-        offsets = []
-        for peak in candidates[np.argsort(power[candidates])[::-1]]:
-            offset = float(freqs[peak] - PILOT_HZ)
-            if power[peak] < 15 * floor:
-                break
-            if all(abs(offset - prior) > 1400 for prior in offsets):
-                offsets.append(offset)
-            if len(offsets) == 2:
-                break
+        offsets = _guard_offsets(data, 0., 125_000, 2)
         for offset in dict.fromkeys((*offsets, 0.)):
             shifted = _mix(data, offset, BASE_RATE)
             for adjusted in (_pilot_correct(shifted, BASE_RATE), shifted):
@@ -99,7 +123,21 @@ class LiveQ250:
                         continue
                     self.next, self.step, self.cfo = start + 3 * step, step, offset
                     self.callsign, self.counter, self.misses = call, (count + 3) & MAX_FRAME_COUNTER, 0
-                    return [self._result(gops[index], count + index, timing[index]) for index in range(3)]
+                    acquired = [self._result(gops[index], count + index, timing[index]) for index in range(3)]
+                    # Lock can be established on a later trio even when
+                    # preceding GOPs are still in the acquisition buffer.
+                    earlier = []
+                    for index in range(1, int(start // step) + 1):
+                        center = round(start - index * step)
+                        lo = max(0, center - 64)
+                        hi = math.ceil(center + step + 64)
+                        counter = (count - index) & MAX_FRAME_COUNTER
+                        verified = self._verified_gop(adjusted[:, lo:hi], center - lo, step, counter, call)
+                        if verified is None:
+                            break
+                        _, fitted, score = verified
+                        earlier.append(self._result(fitted, counter, score))
+                    return earlier[::-1] + acquired
         return []
 
     def _result(self, iq, counter, timing):
@@ -112,27 +150,34 @@ class LiveQ250:
         self.buffer = np.concatenate((self.buffer, samples), axis=-1)
         acquired = []
         if self.next is None:
-            if self.buffer.shape[-1] < 4 * _GOP:
+            if self.buffer.shape[-1] < self.search_after:
                 return acquired
             acquired.extend(self._search())
             if self.next is None:
-                self.buffer = self.buffer[:, -3 * _GOP:].copy()
+                self.buffer = self.buffer[:, -5 * _GOP:].copy()
+                self.search_after = self.buffer.shape[-1] + _GOP
                 return acquired
         while self.next + self.step + 64 < self.buffer.shape[-1]:
             lo = max(0, round(self.next) - 64)
             hi = math.ceil(self.next + self.step + 64)
-            shifted = _mix(self.buffer[:, lo:hi], self.cfo, BASE_RATE)
+            windowed = self.buffer[:, lo:hi]
+            # The guard tone can drift after acquisition, particularly
+            # between two independent PLLs at 5.8 GHz. Track it within the
+            # lock's neighborhood and accept an update only on a valid GOP.
+            offsets = _guard_offsets(windowed, self.cfo, 1800, 1)
             center = round(self.next) - lo
             candidate = None
-            for corrected in (_pilot_correct(shifted, BASE_RATE), shifted):
-                metric = quadrf_timing_metric(corrected[:, :32768:2])
-                window = metric[max(0, center // 2 - 24):center // 2 + 25]
-                start = 2 * (max(0, center // 2 - 24) + int(np.argmax(window)))
-                iq = _gop(corrected, start, self.step)
-                beacons = decode_quadrf_beacons(iq[None], diversity=True, counter_offset=self.counter)
-                if any(b["counter"] == self.counter and b["callsign"] == self.callsign for b in beacons):
-                    candidate = self._result(iq, self.counter, window.max() / max(1e-12, np.median(metric)))
-                    self.next += 0.4 * (lo + start - self.next)
+            for offset in dict.fromkeys((*offsets, self.cfo)):
+                shifted = _mix(windowed, offset, BASE_RATE)
+                for corrected in (_pilot_correct(shifted, BASE_RATE), shifted):
+                    verified = self._verified_gop(corrected, center, self.step, self.counter, self.callsign)
+                    if verified is not None:
+                        start, iq, timing = verified
+                        self.cfo = offset
+                        candidate = self._result(iq, self.counter, timing)
+                        self.next += 0.4 * (lo + start - self.next)
+                        break
+                if candidate is not None:
                     break
             self.next += self.step
             self.counter = (self.counter + 1) & MAX_FRAME_COUNTER
@@ -141,6 +186,7 @@ class LiveQ250:
                 if self.misses >= 3:
                     self.buffer = self.buffer[:, max(0, round(self.next) - 2 * _GOP):].copy()
                     self.next = None
+                    self.search_after = 4 * _GOP
                     return acquired
             else:
                 acquired.append(candidate)
@@ -185,18 +231,31 @@ def _pluto(settings, receive):
             attrs += ["tx_lo", "tx_rf_bandwidth", "tx_hardwaregain_chan0"]
         for name in attrs:
             cleanup.callback(setattr, radio, name, getattr(radio, name))
-        if receive:
-            cleanup.callback(radio.rx_destroy_buffer)
-        else:
+        if not receive:
             cleanup.callback(stop_pluto_tx, radio)
-        radio.sample_rate = RADIO_RATE
-        tune = round(settings.sdr_frequency_mhz * 1e6 - RADIO_IF)
+        radio.sample_rate = PLUTO_RX_RATE if receive else RADIO_RATE
+        tune = round(settings.sdr_frequency_mhz * 1e6 - (PLUTO_RX_IF if receive else RADIO_IF))
         if receive:
             radio.rx_lo = tune
             radio.rx_rf_bandwidth = 1_200_000
             radio.gain_control_mode_chan0 = "manual"
             radio.rx_hardwaregain_chan0 = settings.pluto_rx_gain
-            radio.rx_buffer_size = 32768
+            # Drain the network IIO stream with fewer refills, while retaining
+            # room below Nyquist for the entire Q250 band and carrier error.
+            radio.rx_buffer_size = 131072
+            set_buffers = getattr(radio._rxadc, "set_kernel_buffers_count", None)
+            if set_buffers is not None:
+                try:
+                    set_buffers(PLUTO_RX_DMA_BUFFERS)
+                except OSError as error:
+                    if error.errno not in (errno.ENOSYS, errno.EOPNOTSUPP):
+                        raise
+                else:
+                    # libiio 0.x has a setter but no getter for this count.
+                    cleanup.callback(set_buffers, 4)
+            elif hasattr(radio, "_rx_buffer_num_blocks"):
+                radio._rx_buffer_num_blocks = PLUTO_RX_DMA_BUFFERS
+            cleanup.callback(radio.rx_destroy_buffer)
         else:
             radio.tx_lo = tune
             radio.tx_rf_bandwidth = 1_200_000
@@ -344,8 +403,20 @@ def transmit_q250(iq, settings, cancel, progress):
             for offset in range(0, len(samples), size):
                 if cancel.is_set():
                     return False
-                radio.tx(samples[offset:offset + size] * 16384)
+                block = samples[offset:offset + size] * 32767
+                # The DAC consumes the most significant bits of signed 16-bit
+                # I/Q. Saturate interpolation overshoot before pyadi casts.
+                np.clip(block.real, -32768, 32767, out=block.real)
+                np.clip(block.imag, -32768, 32767, out=block.imag)
+                radio.tx(block)
                 progress((offset + size) / len(samples))
+            # A completed IIO push can still be queued for the DAC. Drain
+            # the hardware queue with silence before powering down the LO.
+            silence = np.zeros(size, np.complex64)
+            for _ in range(4):
+                if cancel.is_set():
+                    return False
+                radio.tx(silence)
             cancel.wait(size / radio.sample_rate)
             return not cancel.is_set()
     with QuadRF(settings.quadrf_tx_host) as radio:

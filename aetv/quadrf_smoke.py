@@ -41,21 +41,33 @@ def quadrf_receive_smoke() -> dict:
     correlation = min(float(np.corrcoef(expected, actual)[0, 1]) for expected, actual in zip(latents, recovered, strict=True))
     if verified != list(range(n_gops)) or not correlation > 0.97:
         raise RuntimeError(f"Q250 receive smoke failed: beacon GOPs {verified}, latent correlation {correlation:.4f}")
-    from .q250_live import LiveQ250, make_burst
+    from .q250_live import BASE_RATE, LiveQ250, make_burst
 
     live_latents = np.concatenate((latents, latents))
     baseband = signal.resample_poly(make_burst(live_latents, "N0CALL", 0.55), 2, 1)
     live_results = {}
-    for channels in (1, 4):
+    seconds = np.arange(baseband.size) / BASE_RATE
+    for channels, carrier_offset in ((1, 105_000), (4, -105_000)):
         receiver = LiveQ250(channels)
-        live_iq = baseband[None] * gains[:channels, None]
+        phase = 2 * np.pi * (carrier_offset * seconds + 175 * seconds**2)
+        shifted = baseband * np.exp(1j * phase).astype(np.complex64)
+        live_iq = shifted[None] * gains[:channels, None]
         decoded = []
         for start in range(0, live_iq.shape[-1], 8192):
             decoded.extend(receiver.feed(live_iq[:, start:start + 8192]))
         if [gop.counter for gop in decoded] != list(range(len(live_latents))) or any(
             gop.callsign != "N0CALL" for gop in decoded
         ):
-            raise RuntimeError(f"Live Q250 synchronization failed with {channels} receive channels")
+            raise RuntimeError(
+                f"Live Q250 synchronization failed with {channels} channels at {carrier_offset} Hz offset"
+            )
+        recovered = [demodulate_quadrf_rx(gop.iq)[0] for gop in decoded]
+        accuracy = min(
+            float(np.corrcoef(expected, actual)[0, 1])
+            for expected, actual in zip(live_latents, recovered, strict=True)
+        )
+        if accuracy <= 0.97:
+            raise RuntimeError(f"Live Q250 latent correlation at {carrier_offset} Hz offset was {accuracy:.4f}")
         live_results[str(channels)] = len(decoded)
     return {
         "verified_gops": len(verified), "latent_correlation": correlation,
