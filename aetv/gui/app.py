@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from aetv.codec import AETVCodec
-from aetv.settings import StationSettings, load_settings, save_settings
+from aetv.settings import Q250_RX_SOURCES, Q250_TX_BACKENDS, StationSettings, load_settings, save_settings
 from aetv.config import RELEASE_MODES
 from aetv.hfchannel import CHANNEL_PROFILES
 from aetv.station import Station
@@ -477,7 +477,7 @@ class MainWindow(QMainWindow):
         candidate.rx_source = self.rx.source.currentData()
         problems = candidate.validate(
             radio_tx=candidate.mode != "Q250" or candidate.tx_backend != "audio",
-            receive=candidate.mode != "Q250" or candidate.rx_source in {"pluto", "quadrf"},
+            receive=candidate.mode != "Q250" or candidate.rx_source in Q250_RX_SOURCES,
         )
         if problems:
             self.rx.status.setText(problems[0])
@@ -651,7 +651,7 @@ class MainWindow(QMainWindow):
                     self.settings.quadrf_tx_host, self.settings.quadrf_rx_host,
                 )
             else:
-                simultaneous_rx = {tx, rx} == {"pluto", "quadrf"}
+                simultaneous_rx = tx in Q250_TX_BACKENDS and rx in Q250_RX_SOURCES and tx != rx
         if self.rx.listening() and (emulating or not simultaneous_rx):
             self.rx.stop()
             self._resume_rx = True

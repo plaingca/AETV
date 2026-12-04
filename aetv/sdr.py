@@ -58,6 +58,19 @@ def _rtl_process_options():
     return options
 
 
+def start_rtl_iq(settings, frequency_hz, sample_rate, *, stderr=subprocess.PIPE):
+    """Open a selected RTL-SDR's unsigned interleaved I/Q stream."""
+    command = [
+        rtl_executable(), "-d", settings.rtl_serial, "-f", str(round(frequency_hz)),
+        "-s", str(sample_rate), "-g", str(settings.rtl_rx_gain), "-b", "65536", "-",
+    ]
+    return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, **_rtl_process_options())
+
+
+def rtl_iq_to_complex(raw):
+    return (raw.astype(np.float32).view(np.complex64) - (127.5 + 127.5j)) / 128
+
+
 def sdr_runtime_smoke():
     """Load native transports without opening a radio or transmitting."""
     import adi
@@ -230,26 +243,7 @@ class SDRCapture:
                 f"VGA {settings.hackrf_rx_vga_gain} dB, RF amp/bias off"
             )
         else:
-            command = [
-                rtl_executable(),
-                "-d",
-                settings.rtl_serial,
-                "-f",
-                str(round(self.preview.lo_hz)),
-                "-s",
-                str(self.rate),
-                "-g",
-                str(settings.rtl_rx_gain),
-                "-b",
-                "65536",
-                "-",
-            ]
-            self._process = subprocess.Popen(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **_rtl_process_options(),
-            )
+            self._process = start_rtl_iq(settings, self.preview.lo_hz, self.rate)
             self._worker("rtl-log", self._read_log)
         self._worker("sdr-convert", self._convert)
         self._worker("sdr-capture", self._capture)
@@ -311,7 +305,7 @@ class SDRCapture:
                     raise RuntimeError(
                         "RTL-SDR stopped producing IQ; check the selected serial and USB driver"
                     )
-                raw = np.frombuffer(data, np.uint8).astype(np.float32)
+                raw = np.frombuffer(data, np.uint8)
                 if len(raw) % 2:
                     raise RuntimeError("Truncated RTL IQ sample")
                 clipped = float(np.mean((raw <= 1) | (raw >= 254)))
@@ -322,7 +316,7 @@ class SDRCapture:
                         f"RTL-SDR ADC overload ({100 * clipped:.1f}% clipped samples); "
                         "lower RTL RX gain and apply RF settings."
                     )
-                iq = ((raw[::2] - 127.5) + 1j * (raw[1::2] - 127.5)) / 128
+                iq = rtl_iq_to_complex(raw)
             self.preview.write(iq)
             now = time.monotonic()
             if self._last_capture is not None:

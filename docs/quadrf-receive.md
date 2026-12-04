@@ -55,10 +55,11 @@ and SoapySDR setup.
 ## Live receive and transmit in the GUI
 
 1. Load the **Q250** model. A GPU is needed to keep up with continuous
-   16 fps inference. Select **QuadRF** or **PlutoSDR** under **Receive**.
+   16 fps inference. Select **QuadRF**, **PlutoSDR**, or **RTL-SDR** under **Receive**.
 2. In **RF details**, enter the QuadRF RX address and gain if using QuadRF.
-   Set **RF center** to the Q250 signal's on-air center, then apply the RF
-   settings. Keep the QuadRF wired to the workstation's network.
+   For RTL-SDR, enter the dongle's serial and the RX gain. Set **RF center**
+   to the Q250 signal's on-air center, then apply the RF settings. Keep the
+   QuadRF wired to the workstation's network when using it.
 3. Click **Listen** to receive. The waterfall shows the tuned baseband and
    video appears after Q250 timing and the transmitted callsign are verified.
 4. For transmit, select the **Radio** route and choose **QuadRF** or
@@ -71,8 +72,10 @@ and SoapySDR setup.
 
 The two QuadRF address fields are independent. A QuadRF and a Pluto can be
 selected in either direction, or you can enter two different QuadRF addresses.
-With distinct radios, the GUI leaves receive running during transmit. For
-QuadRF use the radio's existing SoapySDRServer, usually at
+With distinct radios, the GUI leaves receive running during transmit. For a
+70 cm setup, select **PlutoSDR** to transmit and **RTL-SDR** to receive and
+enter the locally coordinated ATV center. Q250 uses the selected radios'
+tuning ranges. For QuadRF use the radio's existing SoapySDRServer, usually at
 `quadrf.local:55132`. Close any app that is using the same radio stream before
 opening it in AETV. When using a Pluto for 5.8 GHz, its hardware and firmware
 must support that frequency.
@@ -87,9 +90,9 @@ its DC notch clear of the video carriers. The transmitter places its oscillator
 about 350 kHz below the video center to keep transmit LO leakage out of the
 occupied channel as well. Turn automatic correction off to
 center the search on a manual offset. I/Q capture runs
-independently of demodulation for both radios. Both receivers sample at 1.024 MS/s.
+independently of demodulation. All receivers sample at 1.024 MS/s.
 QuadRF sends the four antenna channels in larger TCP records, and Pluto uses
-buffered IIO transfers over USB.
+buffered IIO transfers over USB. RTL-SDR supplies a single I/Q channel via `rtl_sdr`.
 
 Live receive keeps up to sixteen verified GOPs waiting for inference and discards
 older queued GOPs if decoding falls behind. Decoder state restarts when the

@@ -7,6 +7,8 @@ import errno
 from itertools import chain, repeat
 import math
 from queue import Empty, Full, Queue
+import subprocess
+from tempfile import TemporaryFile
 import threading
 import time
 
@@ -22,7 +24,7 @@ from .quadrf_sync import (
 from .quadrf_waveform import (
     QUADRF_FS, QUADRF_GOP_SAMPLES, QUADRF_NCP, QUADRF_NFFT, QUADRF_NSYM, QUADRF_TOTAL_SYMS,
 )
-from .sdr import open_pluto, stop_pluto_tx
+from .sdr import open_pluto, rtl_iq_to_complex, start_rtl_iq, stop_pluto_tx
 from .soapy_remote import QuadRF, RX, TX
 
 BASE_RATE = 2 * QUADRF_FS
@@ -422,6 +424,12 @@ def receive_iq(settings, cancel):
                 yield blocks, rate, offset
         return
     frequency = round(settings.sdr_frequency_mhz * 1e6)
+    if settings.rx_source == "rtlsdr":
+        with _rtl_iq(settings, cancel, frequency - RX_IF) as blocks:
+            yield blocks, RX_RATE, RX_IF
+        return
+    if settings.rx_source != "quadrf":
+        raise ValueError(f"Unsupported Q250 receive source {settings.rx_source!r}")
     with QuadRF(settings.quadrf_rx_host) as radio:
         tune = _quadrf_lo(frequency, RX_IF)
         with radio.configured(RX, tune, RX_RATE, settings.quadrf_rx_gain) as rate:
@@ -431,6 +439,35 @@ def receive_iq(settings, cancel):
                     return _batch_iq(radio.receive(handle, mtu, stop))
                 with _buffer_iq(read, cancel, "quadrf", 192) as blocks:
                     yield blocks, rate, offset
+
+
+@contextmanager
+def _rtl_iq(settings, cancel, tune):
+    label = f"RTL-SDR {settings.rtl_serial}"
+    with TemporaryFile() as log, start_rtl_iq(settings, tune, RX_RATE, stderr=log) as radio:
+        def read(stop):
+            while not stop.is_set():
+                data = radio.stdout.read(2 * 131072)
+                if not data:
+                    if stop.is_set() or cancel.is_set():
+                        return
+                    log.seek(0)
+                    detail = log.read().decode(errors="replace").strip().splitlines()
+                    raise RuntimeError(f"{label} stopped producing I/Q" + (f": {detail[-1]}" if detail else ""))
+                if len(data) % 2:
+                    raise RuntimeError(f"{label} delivered a truncated I/Q sample")
+                yield rtl_iq_to_complex(np.frombuffer(data, np.uint8))[None]
+
+        def stop_reader():
+            if radio.poll() is None:
+                radio.terminate()
+                try:
+                    radio.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    radio.kill()
+
+        with _buffer_iq(read, cancel, label, 16, stop_reader=stop_reader, idle_timeout=3) as blocks:
+            yield blocks
 
 
 def _quadrf_lo(frequency, offset):
@@ -459,7 +496,7 @@ def _batch_iq(blocks):
 
 
 @contextmanager
-def _buffer_iq(read_blocks, cancel, label, capacity):
+def _buffer_iq(read_blocks, cancel, label, capacity, *, stop_reader=None, idle_timeout=None):
     """Drain the hardware stream while the receiver searches for Q250 timing."""
     pending = Queue(maxsize=capacity)
     finished = threading.Event()
@@ -487,17 +524,24 @@ def _buffer_iq(read_blocks, cancel, label, capacity):
             finished.set()
 
     def consume():
+        deadline = time.monotonic() + 10
         while not cancel.is_set():
             if gap.is_set():
                 gap.clear()
                 yield None
             try:
-                yield pending.get(timeout=0.1)
+                block = pending.get(timeout=0.1)
             except Empty:
                 if finished.is_set():
                     if errors:
                         raise errors[0]
                     return
+                if idle_timeout is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(f"{label} stopped delivering I/Q samples")
+            else:
+                yield block
+                if idle_timeout is not None:
+                    deadline = time.monotonic() + idle_timeout
 
     worker = threading.Thread(target=capture, name=f"aetv-{label}-iq", daemon=True)
     worker.start()
@@ -505,7 +549,11 @@ def _buffer_iq(read_blocks, cancel, label, capacity):
         yield consume()
     finally:
         stopped.set()
-        worker.join(timeout=3)
+        try:
+            if stop_reader is not None:
+                stop_reader()
+        finally:
+            worker.join(timeout=3)
         if worker.is_alive():
             raise TimeoutError(f"{label} IQ read did not return before shutdown")
 

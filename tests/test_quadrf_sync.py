@@ -91,6 +91,46 @@ def test_auto_correction_uses_nominal_rf_even_with_a_saved_manual_offset(monkeyp
         assert np.corrcoef(actual, expected)[0, 1] > 0.97
 
 
+def test_q250_decodes_rtl_byte_stream_at_70_cm(monkeypatch):
+    from contextlib import contextmanager
+    from io import BytesIO
+    from threading import Event
+    from types import SimpleNamespace
+    from scipy import signal
+    from aetv import q250_live as live
+    from aetv.config import AETV_MODES
+    from aetv.sdr import IQPreview
+    from aetv.settings import StationSettings
+
+    rng = np.random.default_rng(42)
+    payload = rng.standard_normal((4, QUADRF_LATENTS_PER_GOP), dtype=np.float32)
+    burst = live.make_burst(payload, "QRF", 0.6)
+    raw = signal.resample_poly(burst, 4, 1)
+    raw *= np.exp(2j * np.pi * (live.RX_IF + 1250) * np.arange(len(raw)) / live.RX_RATE)
+    samples = np.rint(127.5 + 128 * raw.view(np.float32)).clip(0, 255).astype(np.uint8)
+
+    @contextmanager
+    def radio(settings, tune, rate, *, stderr):
+        assert settings.rtl_serial == "1002"
+        assert tune == 441394000
+        assert rate == 1024000
+        yield SimpleNamespace(stdout=BytesIO(samples.tobytes()), poll=lambda: 0)
+
+    monkeypatch.setattr(live, "start_rtl_iq", radio)
+    settings = StationSettings(mode="Q250", rx_source="rtlsdr", rtl_serial="1002", sdr_frequency_mhz=441.65)
+    preview = IQPreview(live.RX_RATE, 441650000, AETV_MODES["Q250"])
+    results = []
+    with pytest.raises(RuntimeError, match="RTL-SDR 1002 stopped producing I/Q"):
+        live.capture_q250(settings, Event(), results.append, preview, {"source_discontinuities": 0})
+
+    assert [gop.counter for gop in results] == list(range(len(payload)))
+    assert all(gop.callsign == "QRF" and abs(gop.freq_offset - 1250) < 30 for gop in results)
+    assert preview.lo_hz == 441394000
+    for gop, expected in zip(results, payload):
+        actual, _ = live.demodulate_quadrf_rx(gop.iq)
+        assert np.corrcoef(actual, expected)[0, 1] > 0.97
+
+
 def test_q250_receive_tuning_keeps_dc_outside_the_waterfall_and_video_band():
     from aetv.config import AETV_MODES
     from aetv.q250_live import PILOT_HZ, RX_IF, RX_RATE
