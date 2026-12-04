@@ -50,12 +50,13 @@ class StationSettings:
     mode: str = "V8"
     checkpoint: str = ""
     torch_device: str = ""
+    q250_audio_model: str = ""
 
     audio_input: str = ""
     audio_output: str = ""
     microphone_input: str = ""
     audio_playback_output: str = ""
-    waveform_mode: str = "video"  # video | analog_av
+    waveform_mode: str = "video"  # video | analog_av | q250_av
     av_video_power: float = 0.5
     av_microphone_mix: float = 0.5
     rx_audio_mode: str = "mono"  # mono | iq
@@ -142,10 +143,12 @@ class StationSettings:
             problems.append(f"mode {self.mode!r} is not a validated release mode")
         if not 0.05 <= self.tx_level <= 1.0:
             problems.append("TX level must be between 0.05 and 1.0")
-        if self.waveform_mode not in {"video", "analog_av"}:
+        if self.waveform_mode not in {"video", "analog_av", "q250_av"}:
             problems.append(f"unknown waveform mode {self.waveform_mode!r}")
         if self.waveform_mode == "analog_av" and self.mode not in {"V8", "AC16"}:
             problems.append("A/V transport requires video mode V8 or AC16")
+        if self.waveform_mode == "q250_av" and self.mode != "Q250":
+            problems.append("Split-edge stereo audio requires Q250")
         if not 0.0 <= self.av_video_power <= 1.0:
             problems.append("A/V video power must be between 0 and 1")
         if not 0.0 <= self.av_microphone_mix <= 1.0:

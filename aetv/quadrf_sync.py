@@ -32,6 +32,7 @@ from .quadrf_waveform import (
 
 # Experimental QuadRF beacon using V8's Golay and CRC format.
 BEACON_MODE = 15
+Q250_AV_BEACON_MODE = 14
 BEACON_CALLSIGN = "QRF"
 BEACON_AMPLITUDE = 0.27
 _BEACON_POS = _LAYOUT["data_pos"][: 2 * SUPERFRAME_LEN]
@@ -96,27 +97,38 @@ def acquire_quadrf_bookends(
     return first + len(word) * rate, QUADRF_FS * rate, scores, metric
 
 
+_AV_BEACON_BINS = np.array([-49, 49]) % QUADRF_NFFT
+_AV_BEACON_REF = _DIVERSITY_REF[:2]
+_AV_BEACON_CARRIERS = (
+    np.exp(2j * np.pi * np.arange(-QUADRF_NCP, QUADRF_NFFT)[:, None] * _AV_BEACON_BINS / QUADRF_NFFT)
+    * _AV_BEACON_REF
+).astype(np.complex64)
+
+
 def add_quadrf_beacons(
     gops: np.ndarray, *, diversity: bool = False, counter_offset: int = 0, callsign: str = BEACON_CALLSIGN,
+    audio: bool = False,
 ) -> np.ndarray:
     """Place two copies of the V8 beacon on the spare DC resource element."""
     frames = gops.copy()
     symbols = frames[:, :QUADRF_TOTAL_SYMS * QUADRF_NSYM].reshape(
         len(frames), QUADRF_TOTAL_SYMS, QUADRF_NSYM
     )
+    mode = Q250_AV_BEACON_MODE if audio else BEACON_MODE
+    carriers = _AV_BEACON_CARRIERS if audio else _DIVERSITY_CARRIERS
     for i, frame in enumerate(symbols):
-        chips = encode_superframe((counter_offset + i) & MAX_FRAME_COUNTER, callsign, BEACON_MODE)
+        chips = encode_superframe((counter_offset + i) & MAX_FRAME_COUNTER, callsign, mode)
         copies = np.tile(chips, 2).astype(np.float32)
         frame[_BEACON_POS] += (BEACON_AMPLITUDE * copies)[:, None]
         if diversity:
-            frame[_PILOT_POS] += _DIVERSITY_AMPLITUDE * _DIVERSITY_CARRIERS.sum(axis=1)
-            for positions, carrier in zip(_DIVERSITY_POS.T, _DIVERSITY_CARRIERS.T, strict=True):
+            frame[_PILOT_POS] += _DIVERSITY_AMPLITUDE * carriers.sum(axis=1)
+            for positions, carrier in zip(_DIVERSITY_POS[:, :carriers.shape[1]].T, carriers.T, strict=True):
                 frame[positions] += (_DIVERSITY_AMPLITUDE * copies)[:, None] * carrier
     return frames
 
 
 def decode_quadrf_beacons(
-    gops: np.ndarray, *, diversity: bool = False, counter_offset: int = 0,
+    gops: np.ndarray, *, diversity: bool = False, counter_offset: int = 0, audio: bool = False,
 ) -> list[dict[str, int | str]]:
     """Equalize soft DC chips from adjacent DMRS estimates and check the V8 CRC."""
     symbols = gops[:, :QUADRF_TOTAL_SYMS * QUADRF_NSYM].reshape(
@@ -130,6 +142,9 @@ def decode_quadrf_beacons(
     pilot_ref = _LAYOUT["zc"][adjacent].conj()
     found = []
     observations = []
+    mode = Q250_AV_BEACON_MODE if audio else BEACON_MODE
+    bins, ref = (_AV_BEACON_BINS, _AV_BEACON_REF) if audio else (_DIVERSITY_BINS, _DIVERSITY_REF)
+    positions = _DIVERSITY_POS[:, :len(bins)]
     for g, grid in enumerate(grids):
         chan = (grid[pilot_pos][:, QUADRF_ACTIVE_BINS[adjacent]] * pilot_ref).mean(axis=1)
         h = np.interp(_BEACON_POS, pilot_pos, chan)
@@ -137,14 +152,14 @@ def decode_quadrf_beacons(
         # A known pilot phase lets the two observations combine as soft bits.
         soft = chips.sum(axis=0)
         if diversity:
-            pilots = grid[pilot_pos[:, None], _DIVERSITY_BINS] * _DIVERSITY_REF.conj()
+            pilots = grid[pilot_pos[:, None], bins] * ref.conj()
             # Average neighboring DMRS observations to avoid fitting noise
             # independently on each edge carrier.
             tracked = ndimage.uniform_filter1d(pilots, size=5, axis=0)
             h_edge = np.stack([
-                np.interp(pos, pilot_pos, ref) for pos, ref in zip(_DIVERSITY_POS.T, tracked.T, strict=True)
+                np.interp(pos, pilot_pos, ref) for pos, ref in zip(positions.T, tracked.T, strict=True)
             ], axis=1)
-            edge = grid[_DIVERSITY_POS, _DIVERSITY_BINS] * _DIVERSITY_REF.conj()
+            edge = grid[positions, bins] * ref.conj()
             noise = np.mean(np.abs(pilots - tracked) ** 2, axis=0).clip(min=1e-9)
             edge_soft = ((edge * h_edge.conj()).real / noise).sum(axis=1)
             # DC channel estimates use the standard ZC pilot amplitude.
@@ -153,19 +168,19 @@ def decode_quadrf_beacons(
             soft = (scale * soft / dc_noise) + edge_soft.reshape(2, SUPERFRAME_LEN).sum(axis=0)
         if diversity:
             observations.append(soft)
-        obs = decode_superframe(soft[SYNC_LEN:], expected_mode=BEACON_MODE)
+        obs = decode_superframe(soft[SYNC_LEN:], expected_mode=mode)
         if obs is not None:
             counter, callsign, _ = obs
             found.append({"gop": g, "counter": counter, "callsign": callsign})
     if diversity and observations and sum(
         r["counter"] == ((counter_offset + r["gop"]) & MAX_FRAME_COUNTER) for r in found
     ) < 2:
-        return _combine_quadrf_beacon_observations(np.stack(observations), found, counter_offset)
+        return _combine_quadrf_beacon_observations(np.stack(observations), found, counter_offset, mode)
     return found
 
 
 def _combine_quadrf_beacon_observations(
-    observations: np.ndarray, decoded: list[dict[str, int | str]], counter_offset: int = 0,
+    observations: np.ndarray, decoded: list[dict[str, int | str]], counter_offset: int = 0, mode: int = BEACON_MODE,
 ) -> list[dict[str, int | str]]:
     # Repeat only complete Golay words that describe the station and mode.
     # Each GOP still needs its own observed counter, CRC and sync chips.
@@ -177,12 +192,12 @@ def _combine_quadrf_beacon_observations(
     expected = (sync @ SYNC) / (np.linalg.norm(sync, axis=1) * np.linalg.norm(SYNC)).clip(min=1e-12)
     good = np.flatnonzero(expected >= 0.35)
     if len(good) < 2:
-        return _match_quadrf_beacon_codebook(soft, decoded, counter_offset)
+        return _match_quadrf_beacon_codebook(soft, decoded, counter_offset, mode)
     payload = soft[:, SYNC_LEN:].copy()
     payload[good, first:last] = payload[good, first:last].sum(axis=0)
     observations_by_station = {}
     for g in good:
-        candidates = _payload_candidates(payload[g], BEACON_MODE, budget=256)
+        candidates = _payload_candidates(payload[g], mode, budget=256)
         for counter, callsign, _ in candidates:
             if counter == ((counter_offset + g) & MAX_FRAME_COUNTER):
                 observations_by_station.setdefault(callsign, {})[int(g)] = {
@@ -194,15 +209,15 @@ def _combine_quadrf_beacon_observations(
         merged = {r["gop"]: r for r in decoded if r["callsign"] == verified_station}
         merged.update(verified[0])
         return [merged[g] for g in sorted(merged)]
-    return _match_quadrf_beacon_codebook(soft, decoded, counter_offset)
+    return _match_quadrf_beacon_codebook(soft, decoded, counter_offset, mode)
 
 
-@lru_cache(maxsize=1)
-def _quadrf_counter_codebook() -> tuple[np.ndarray, np.ndarray]:
+@lru_cache(maxsize=2)
+def _quadrf_counter_codebook(mode: int = BEACON_MODE) -> tuple[np.ndarray, np.ndarray]:
     # Diversity mode transmits a fixed station and mode. Every valid counter
     # maps to a distinct complete V8 codeword including the CRC parity.
     code = np.stack([
-        encode_superframe(counter, BEACON_CALLSIGN, BEACON_MODE)
+        encode_superframe(counter, BEACON_CALLSIGN, mode)
         for counter in range(MAX_FRAME_COUNTER + 1)
     ])
     varying = np.flatnonzero(np.any(code != code[:1], axis=0))
@@ -210,9 +225,9 @@ def _quadrf_counter_codebook() -> tuple[np.ndarray, np.ndarray]:
 
 
 def _match_quadrf_beacon_codebook(
-    soft: np.ndarray, decoded: list[dict[str, int | str]], counter_offset: int = 0,
+    soft: np.ndarray, decoded: list[dict[str, int | str]], counter_offset: int = 0, mode: int = BEACON_MODE,
 ) -> list[dict[str, int | str]]:
-    code, varying = _quadrf_counter_codebook()
+    code, varying = _quadrf_counter_codebook(mode)
     observations = soft[:, varying]
     scores = observations @ code.T
     scores /= (np.linalg.norm(observations, axis=1) * np.sqrt(len(varying))).clip(min=1e-12)[:, None]

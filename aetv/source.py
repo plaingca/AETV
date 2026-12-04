@@ -586,23 +586,23 @@ def iter_video_file(
 
 
 def read_video_audio(
-    path: str | Path, duration_s: float, rate: int = 8000, *, start_s: float = 0.0
+    path: str | Path, duration_s: float, rate: int = 8000, *, start_s: float = 0.0, channels: int = 1
 ) -> np.ndarray:
-    """Decode a media file's first mono audio track, padding silence as needed."""
+    """Decode a media file's first audio track, padding silence as needed."""
     samples = max(0, int(round(float(duration_s) * rate)))
     command = [
         ffmpeg_executable(), "-v", "error", "-ss", f"{start_s:.6f}",
-        "-i", str(path), "-vn", "-ac", "1",
+        "-i", str(path), "-vn", "-ac", str(channels),
         "-ar", str(rate), "-t", f"{duration_s:.6f}", "-f", "f32le", "pipe:1",
     ]
     proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
-    if proc.returncode:
-        # A video without an audio stream is a valid silent program source.
-        return np.zeros(samples, dtype=np.float32)
-    audio = np.frombuffer(proc.stdout, dtype="<f4").astype(np.float32, copy=True)
-    if len(audio) < samples:
-        audio = np.pad(audio, (0, samples - len(audio)))
-    return audio[:samples]
+    # A video without an audio stream is a valid silent program source.
+    audio = (np.frombuffer(proc.stdout, dtype="<f4").copy()
+                 if not proc.returncode else np.empty(0, np.float32))
+    if len(audio) < samples * channels:
+        audio = np.pad(audio, (0, samples * channels - len(audio)))
+    audio = audio[:samples * channels]
+    return audio if channels == 1 else audio.reshape(-1, channels)
 
 
 def collect_gops(
@@ -630,7 +630,7 @@ def write_mp4(
     audio: np.ndarray | None = None,
     audio_rate: int = 8_000,
 ) -> None:
-    """Write RGB frames and optional mono program audio to an H.264 MP4."""
+    """Write RGB frames and optional mono or stereo program audio to an H.264 MP4."""
     if frames.ndim != 4 or frames.shape[-1] != 3:
         raise ValueError(f"expected (T, H, W, 3), got {frames.shape}")
     count, height, width, _ = frames.shape
@@ -645,9 +645,11 @@ def write_mp4(
 
         duration_s = count / float(fps)
         wanted = max(0, int(round(duration_s * int(audio_rate))))
-        samples = np.asarray(audio, dtype=np.float32).reshape(-1)[:wanted]
+        samples = np.asarray(audio, dtype=np.float32)[:wanted]
+        if samples.ndim not in (1, 2) or (samples.ndim == 2 and samples.shape[1] not in (1, 2)):
+            raise ValueError("audio must have shape (samples,) or (samples, channels)")
         if len(samples) < wanted:
-            samples = np.pad(samples, (0, wanted - len(samples)))
+            samples = np.pad(samples, [(0, wanted - len(samples))] + [(0, 0)] * (samples.ndim - 1))
         handle = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
         handle.close()
         audio_path = Path(handle.name)
@@ -657,7 +659,8 @@ def write_mp4(
         command.append("-an")
     command.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "16"])
     if audio_path is not None:
-        command.extend(["-c:a", "aac", "-b:a", "96k", "-shortest"])
+        bitrate = "192k" if samples.ndim == 2 and samples.shape[1] == 2 else "96k"
+        command.extend(["-c:a", "aac", "-b:a", bitrate, "-shortest"])
     command.extend(["-pix_fmt", "yuv420p", str(path)])
     try:
         proc = subprocess.run(

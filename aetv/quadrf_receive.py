@@ -39,7 +39,7 @@ _TRACKING_PILOT_HZ = 110_000
 _IQ_BYTES_PER_SAMPLE = 4 * 2 * 2
 
 
-def modulate_q250(latents: np.ndarray) -> np.ndarray:
+def modulate_q250(latents: np.ndarray, *, audio: np.ndarray | None = None) -> np.ndarray:
     """Generate Q250 DFT-s-OFDM I/Q for the portable transmitter."""
     latents = np.asarray(latents, dtype=np.float32).reshape(-1, QUADRF_LATENTS_PER_GOP)
     latents = latents / np.sqrt(np.mean(latents**2, axis=-1, keepdims=True) + 1e-8)
@@ -54,6 +54,10 @@ def modulate_q250(latents: np.ndarray) -> np.ndarray:
     grid[:, _LAYOUT["data_pos"][:, None], QUADRF_ACTIVE_BINS] = fft.fftshift(
         fft.fft(data, axis=-1, norm="ortho"), axes=-1,
     )
+    if audio is not None:
+        from .q250_audio_phy import fill_audio_grid
+
+        fill_audio_grid(grid, audio)
     body = fft.ifft(grid, axis=-1, norm="ortho")
     framed = np.concatenate([body[..., -QUADRF_NCP:], body], axis=-1).reshape(len(latents), -1)
     framed = np.pad(framed, ((0, 0), (0, QUADRF_GOP_SAMPLES - framed.shape[1])))
@@ -88,9 +92,9 @@ def _mix(iq: np.ndarray, offset_hz: float, rate: float) -> np.ndarray:
     return iq * carrier
 
 
-def _pilot_correct(iq: np.ndarray, rate: float) -> np.ndarray:
+def _pilot_correct(iq: np.ndarray, rate: float, pilot_hz: int = _TRACKING_PILOT_HZ) -> np.ndarray:
     """Remove common phase noise when a coherent upper-guard pilot is present."""
-    reference = _mix(iq, _TRACKING_PILOT_HZ, rate)
+    reference = _mix(iq, pilot_hz, rate)
     taps = signal.firwin(2049, 900, fs=rate).astype(np.float32)
     tracked = signal.oaconvolve(reference, taps[None, :], mode="same", axes=-1)
     decimation = max(1, round(rate / 4000))
@@ -113,10 +117,10 @@ def _grid(iq: np.ndarray) -> np.ndarray:
     return fft.fft(symbols[..., QUADRF_NCP:], axis=-1, norm="ortho")
 
 
-def combine_quadrf_channels(iq: np.ndarray) -> np.ndarray:
+def combine_quadrf_channels(iq: np.ndarray, *, noise_bins=QUADRF_NOISE_BINS) -> np.ndarray:
     """Coherently sum four aligned antennas, with pilot phase and noise weights."""
     grid = _grid(iq)
-    noise = np.median(np.mean(np.abs(grid[..., QUADRF_NOISE_BINS]) ** 2, axis=-1), axis=-1).clip(1e-9)
+    noise = np.median(np.mean(np.abs(grid[..., noise_bins]) ** 2, axis=-1), axis=-1).clip(1e-9)
     pilots = grid[:, _PILOTS][:, :, QUADRF_ACTIVE_BINS] * _PILOT_PHASE
     # The first lane is unnecessary as a phase reference. Use the aggregate
     # phase change between pilots so a fade on one antenna cannot break lock.
@@ -132,9 +136,30 @@ def combine_quadrf_channels(iq: np.ndarray) -> np.ndarray:
 
 def demodulate_quadrf_rx(iq: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Recover DFT-s-OFDM latents and reliability from a combined Q250 GOP."""
-    scale = math.sqrt(QUADRF_NACTIVE / QUADRF_NFFT * _GOP_BODY / QUADRF_GOP_SAMPLES)
+    return _recover_video(*_prepare_grid(iq, False))
+
+
+def demodulate_q250_av(iq: np.ndarray):
+    """Recover the unchanged picture payload and a quarter of a stereo word."""
+    from .q250_audio_phy import recover_audio_grid
+
+    grid, noise = _prepare_grid(iq, True)
+    return (*_recover_video(grid, noise), *recover_audio_grid(grid, noise))
+
+
+def _prepare_grid(iq, audio):
+    from .quadrf_waveform import Q250_AUDIO_BINS, Q250_AUDIO_GAIN, Q250_AV_NOISE_BINS
+
+    active_power = QUADRF_NACTIVE + (len(Q250_AUDIO_BINS) * Q250_AUDIO_GAIN**2 if audio else 0)
+    scale = math.sqrt(active_power / QUADRF_NFFT * _GOP_BODY / QUADRF_GOP_SAMPLES)
     grid = _grid(iq) * scale
-    noise = np.mean(np.abs(grid[:, QUADRF_NOISE_BINS]) ** 2, axis=-1)[2:].clip(1e-7)
+    bins = Q250_AV_NOISE_BINS if audio else QUADRF_NOISE_BINS
+    noise = np.mean(np.abs(grid[:, bins]) ** 2, axis=-1)[2:].clip(1e-7)
+    median = np.partition(noise, (len(noise) - 1) // 2)[(len(noise) - 1) // 2]
+    return grid, .7 * median + .3 * noise[_DATA - 2, None]
+
+
+def _recover_video(grid, noise):
 
     pilots = grid[_PILOTS][:, QUADRF_ACTIVE_BINS] * _PILOT_PHASE
     pilots = ndimage.convolve1d(pilots, [0.06, 0.12, 0.20, 0.24, 0.20, 0.12, 0.06], axis=1, mode="nearest")
@@ -142,8 +167,7 @@ def demodulate_quadrf_rx(iq: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     right = _LAYOUT["w_right"][:, None]
     channel = (1 - right) * pilots[_LAYOUT["p_left"]] + right * pilots[_LAYOUT["p_right"]]
     power = np.abs(channel) ** 2
-    noise_median = np.partition(noise, (len(noise) - 1) // 2)[(len(noise) - 1) // 2]
-    denominator = power + (0.7 * noise_median + 0.3 * noise[_DATA - 2, None]) + 1e-6
+    denominator = power + noise + 1e-6
     equalized = grid[_DATA][:, QUADRF_ACTIVE_BINS] * channel.conj() / denominator
     alpha = np.clip(power / denominator, 1e-4, 0.9999).mean(axis=-1, keepdims=True)
     despread = fft.ifft(fft.ifftshift(equalized, axes=-1), axis=-1, norm="ortho") / alpha.clip(0.05)

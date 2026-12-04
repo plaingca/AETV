@@ -177,9 +177,12 @@ class SettingsDialog(QDialog):
 
     def apply_to(self, settings: StationSettings) -> None:
         settings.callsign = normalize_callsign(self.callsign.text()) or "N0CALL"
-        settings.waveform_mode = "analog_av" if self.mode.currentData() in {"V8_AV", "AC16_AV"} else "video"
-        settings.mode = self.mode.currentData().removesuffix("_AV")
+        selected = self.mode.currentData()
+        settings.waveform_mode = {"V8_AV": "analog_av", "AC16_AV": "analog_av",
+                                  "Q250_AV": "q250_av"}.get(selected, "video")
+        settings.mode = selected.removesuffix("_AV")
         settings.checkpoint = self.checkpoint.text().strip()
+        settings.q250_audio_model = self.q250_audio_model.text().strip()
         selected_device = self.torch_device.currentData()
         settings.torch_device = (
             str(selected_device)
@@ -248,7 +251,8 @@ class SettingsDialog(QDialog):
         v8 = AETV_MODES["V8"]
         self.mode.addItem(f"V8 A/V — {v8.description} + analog audio", "V8_AV")
         self.mode.addItem("AC16 A/V · 20 kHz — 256×144 @ 10 fps + 3.3 kHz audio", "AC16_AV")
-        selected = f"{self._settings.mode}_AV" if self._settings.waveform_mode == "analog_av" else self._settings.mode
+        self.mode.addItem("Q250 A/V · 512×288 @ 16 fps + 50 kHz JSCC stereo", "Q250_AV")
+        selected = f"{self._settings.mode}_AV" if self._settings.waveform_mode != "video" else self._settings.mode
         self.mode.setCurrentIndex(max(0, self.mode.findData(selected)))
         self.checkpoint = QLineEdit(self._settings.checkpoint)
         self.checkpoint.setPlaceholderText(
@@ -286,6 +290,16 @@ class SettingsDialog(QDialog):
         form.addRow("Callsign", self.callsign)
         form.addRow("Mode", self.mode)
         form.addRow("Checkpoint", ck)
+        self.q250_audio_model = QLineEdit(self._settings.q250_audio_model)
+        self.q250_audio_model.setPlaceholderText("q250-audio.json")
+        audio_browse = QPushButton("File…")
+        audio_browse.clicked.connect(self._browse_q250_audio)
+        audio_controls = QWidget()
+        audio_row = QHBoxLayout(audio_controls)
+        audio_row.setContentsMargins(0, 0, 0, 0)
+        audio_row.addWidget(self.q250_audio_model, 1)
+        audio_row.addWidget(audio_browse)
+        form.addRow("Q250 audio model", audio_controls)
         form.addRow("Compute", self.torch_device)
         form.addRow("Transmit length", self.gops)
         form.addRow("Webcam", self.camera)
@@ -645,6 +659,11 @@ class SettingsDialog(QDialog):
         )
         if path:
             self.checkpoint.setText(path)
+
+    def _browse_q250_audio(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Q250 audio model", "", "ONNX bundle manifest (*.json)")
+        if path:
+            self.q250_audio_model.setText(path)
 
     def _browse_receive(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "Received video folder")

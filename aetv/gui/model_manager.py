@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
 )
 
 from aetv.codec import (
+    HF_Q250_AUDIO_REPO,
+    Q250_AUDIO_MODE,
     ReleaseModelStatus,
     download_runtime_bundle,
     inspect_release_models,
@@ -28,6 +30,13 @@ from aetv.codec import (
 )
 from aetv.config import RELEASE_MODE_LABELS, RELEASE_MODES
 from aetv.gui.desktop import open_directory, open_web_url
+
+
+_MODEL_ROWS = (*RELEASE_MODES, Q250_AUDIO_MODE)
+_MODEL_LABELS = {
+    **RELEASE_MODE_LABELS,
+    Q250_AUDIO_MODE: "Q250 stereo audio — optional add-on for Q250 A/V",
+}
 
 
 def _mib(value: int) -> str:
@@ -41,7 +50,7 @@ class ModelInventoryThread(QThread):
 
     def run(self) -> None:
         try:
-            self.complete.emit(inspect_release_models(RELEASE_MODES), "")
+            self.complete.emit(inspect_release_models(_MODEL_ROWS), "")
         except Exception as error:
             self.complete.emit({}, str(error))
 
@@ -67,7 +76,7 @@ class _ModelDownloadThread(QThread):
         except Exception as error:
             error_message = str(error)
         try:
-            statuses = inspect_release_models(RELEASE_MODES)
+            statuses = inspect_release_models(_MODEL_ROWS)
         except Exception as error:
             statuses = {}
             error_message = error_message or str(error)
@@ -113,8 +122,8 @@ class ModelManagerDialog(QDialog):
         grid = QGridLayout()
         grid.addWidget(QLabel("Model"), 0, 0)
         grid.addWidget(QLabel("Status"), 0, 1)
-        for row, mode in enumerate(RELEASE_MODES, start=1):
-            check = QCheckBox(RELEASE_MODE_LABELS[mode])
+        for row, mode in enumerate(_MODEL_ROWS, start=1):
+            check = QCheckBox(_MODEL_LABELS[mode])
             check.toggled.connect(self._refresh_controls)
             status_label = QLabel("Checking…")
             self._checks[mode] = check
@@ -136,7 +145,8 @@ class ModelManagerDialog(QDialog):
         layout.addWidget(cache_path)
 
         source = QLabel(
-            'Source: <a href="https://huggingface.co/AETV/AETV">AETV/AETV on Hugging Face</a>'
+            'Source: <a href="https://huggingface.co/AETV/AETV">AETV on Hugging Face</a>'
+            f' · <a href="https://huggingface.co/{HF_Q250_AUDIO_REPO}">Q250 audio</a>'
         )
         # Qt's automatic browser opener inherits the frozen app's library
         # paths, which can break the system shell/browser (for example Readline).
@@ -212,7 +222,7 @@ class ModelManagerDialog(QDialog):
     def _apply_statuses(self, statuses: dict[str, ReleaseModelStatus]) -> None:
         self._statuses = statuses
         offline = bool(os.environ.get("AETV_OFFLINE"))
-        for mode in RELEASE_MODES:
+        for mode in _MODEL_ROWS:
             status = statuses.get(mode)
             check = self._checks[mode]
             label = self._status_labels[mode]
@@ -269,7 +279,7 @@ class ModelManagerDialog(QDialog):
     def _download_selected(self) -> None:
         modes = [
             mode
-            for mode in RELEASE_MODES
+            for mode in _MODEL_ROWS
             if self._checks[mode].isChecked() and self._checks[mode].isEnabled()
         ]
         if not modes:
@@ -294,7 +304,7 @@ class ModelManagerDialog(QDialog):
     def _download_progress(
         self, mode: str, done: int, total: int, detail: str
     ) -> None:
-        label = RELEASE_MODE_LABELS[mode].split(" — ", 1)[0]
+        label = _MODEL_LABELS[mode].split(" — ", 1)[0]
         self.progress_label.setText(
             f"{label}: {detail} · {_mib(done)} of {_mib(total)}"
         )

@@ -222,3 +222,15 @@ def test_settings_cannot_mutate_active_transmission(monkeypatch):
 
     assert opened == []
     assert status.text == "settings cannot be changed during a transmission"
+
+
+def test_q250_audio_addon_does_not_count_as_an_installed_video_mode(tmp_path):
+    from aetv.codec import Q250_AUDIO_MODE
+
+    dialog = ModelManagerDialog("Q250", statuses={
+        Q250_AUDIO_MODE: ReleaseModelStatus(Q250_AUDIO_MODE, True, tmp_path / "q250-audio.json", "ONNX Runtime"),
+    }, first_run=True)
+    assert not dialog._checks[Q250_AUDIO_MODE].isEnabled()
+    assert not dialog.installed_modes()
+    assert not dialog.continue_button.isEnabled()
+    dialog.close()

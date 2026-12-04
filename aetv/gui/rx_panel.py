@@ -593,13 +593,13 @@ class ReceivePanel(QWidget):
         self.auto_kiwi.setVisible(kiwi)
         self.kiwi_recommendation.setVisible(kiwi)
         self.path_planner_button.setVisible(kiwi)
-        av = self.station.settings.waveform_mode == "analog_av"
+        av = self.station.settings.waveform_mode != "video"
         self.playback_label.setVisible(av)
         self.playback_device.setVisible(av)
         for index in range(self.audio_meter_row.count()):
             widget = self.audio_meter_row.itemAt(index).widget()
             if widget is not None:
-                widget.setVisible(av)
+                widget.setVisible(self.station.settings.waveform_mode == "analog_av")
         if kiwi and self.auto_kiwi.isChecked() and not self._receivers:
             QTimer.singleShot(0, self._refresh_kiwis)
         self.controls.updateGeometry()
@@ -1175,7 +1175,7 @@ class ReceivePanel(QWidget):
             return
         self._waterfall.set_mode(
             self.station.settings.mode,
-            self.station.settings.waveform_mode == "analog_av",
+            self.station.settings.waveform_mode != "video",
         )
         self._waterfall.set_ring(ring)
         if ring is None:

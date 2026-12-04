@@ -135,3 +135,10 @@ def _build_layout() -> dict[str, np.ndarray]:
 
 
 _LAYOUT = _build_layout()
+
+# Split-edge Q250 audio keeps the released picture grid and timing.
+Q250_AUDIO_BINS = np.r_[np.arange(-61, -49), np.arange(50, 63)] % QUADRF_NFFT
+Q250_AV_NOISE_BINS = np.array([-64, -63, -62]) % QUADRF_NFFT
+Q250_AV_PILOT_HZ = 126_000
+Q250_AUDIO_VALUES = 4_800
+Q250_AUDIO_GAIN = 10 ** (2 / 20)
