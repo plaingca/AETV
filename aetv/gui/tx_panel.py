@@ -48,6 +48,9 @@ from aetv.gui.clip_grid import ClipGrid
 from aetv.gui.widgets import AdaptiveRow, AudioLevelMeter, ControlTabs, ElidingLabel, VideoView
 
 
+_AV_WAVEFORMS = {"V8_AV": "analog_av", "AC16_AV": "analog_av", "Q250_AV": "q250_av"}
+
+
 class _RegionSelector(QDialog):
     """A translucent virtual-desktop overlay used to drag a capture region."""
 
@@ -181,7 +184,7 @@ class TransmitPanel(QWidget):
     def sync_from_config(self) -> None:
         settings = self.station.settings
         previous = self.mode.blockSignals(True)
-        selected = f"{settings.mode}_AV" if settings.waveform_mode == "analog_av" else settings.mode
+        selected = f"{settings.mode}_AV" if settings.waveform_mode != "video" else settings.mode
         self.mode.setCurrentIndex(max(0, self.mode.findData(selected)))
         self.mode.blockSignals(previous)
         self.gops.setValue(settings.gops)
@@ -341,6 +344,7 @@ class TransmitPanel(QWidget):
             "V8_AV",
         )
         self.mode.addItem("AC16 A/V · 20 kHz — 256×144 @ 10 fps + 3.3 kHz audio", "AC16_AV")
+        self.mode.addItem("Q250 A/V · 512×288 @ 16 fps + 50 kHz JSCC stereo", "Q250_AV")
         for combo in (self.camera, self.screen_target, self.mode):
             combo.setMinimumContentsLength(12)
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -977,9 +981,7 @@ class TransmitPanel(QWidget):
     def _apply_panel_settings(self) -> None:
         settings = self.station.settings
         settings.mode = self._selected_mode_name()
-        settings.waveform_mode = (
-            "analog_av" if self.mode.currentData() in {"V8_AV", "AC16_AV"} else "video"
-        )
+        settings.waveform_mode = _AV_WAVEFORMS.get(self.mode.currentData(), "video")
         settings.gops = int(self.gops.value())
         settings.tx_level = float(10 ** (self.level_db.value() / 20.0))
         settings.camera_index = int(self.camera.currentData() or 0)
@@ -1006,19 +1008,12 @@ class TransmitPanel(QWidget):
         self._sync_stream_length()
 
     def _selected_mode_name(self) -> str:
-        return self.mode.currentData().removesuffix("_AV") if self.mode.currentData() in {"V8_AV", "AC16_AV"} else (
-            self.mode.currentData() or self.station.settings.mode
-        )
+        return (self.mode.currentData() or self.station.settings.mode).removesuffix("_AV")
 
     def _on_mode_changed(self, index: int) -> None:
         selected = self.mode.currentData()
-        base_mode = selected.removesuffix("_AV") if selected in {"V8_AV", "AC16_AV"} else (
-            selected or self.station.settings.mode
-        )
-        waveform_mode = (
-            "analog_av" if selected in {"V8_AV", "AC16_AV"} else "video"
-        )
-        self.station.settings.waveform_mode = waveform_mode
+        base_mode = (selected or self.station.settings.mode).removesuffix("_AV")
+        self.station.settings.waveform_mode = _AV_WAVEFORMS.get(selected, "video")
         if hasattr(self, "gops"):
             self.gops.setSuffix(" GOP" if base_mode == "Q250" else " s")
             self._sync_stream_length()
@@ -1037,11 +1032,12 @@ class TransmitPanel(QWidget):
         self.modeRequested.emit(base_mode)
 
     def _sync_av_controls(self) -> None:
-        visible = self.mode.currentData() in {"V8_AV", "AC16_AV"}
+        waveform = _AV_WAVEFORMS.get(self.mode.currentData(), "video")
+        visible = waveform == "analog_av"
         for index in range(self.av_row.count()):
             widget = self.av_row.itemAt(index).widget()
             if widget is not None:
-                widget.setVisible(visible)
+                widget.setVisible(visible or (waveform == "q250_av" and index < 2))
         for index in range(self.mix_row.count()):
             widget = self.mix_row.itemAt(index).widget()
             if widget is not None:

@@ -32,7 +32,8 @@ def load_validation(path):
     av = selected.endswith("_AV")
     settings = StationSettings(
         mode=selected.removesuffix("_AV") if av else selected,
-        waveform_mode="analog_av" if av else "video",
+        waveform_mode="q250_av" if selected == "Q250_AV" else "analog_av" if av else "video",
+        q250_audio_model=config.get("q250_audio_model", ""),
         tx_backend=config.get("transmitter", "pluto"),
         rx_source=config.get("receiver", "rtlsdr"),
         gops=gops,
@@ -66,6 +67,8 @@ def load_validation(path):
     problems = settings.validate()
     if settings.tx_backend not in {"pluto", "hackrf", "quadrf"}:
         problems.append("OTA validation requires a Pluto, HackRF or QuadRF transmitter")
+    if settings.waveform_mode == "q250_av" and gops % 4:
+        problems.append("Q250 A/V validation needs a whole number of seconds (four GOPs per second)")
     if settings.mode == "Q250" and gops < 3:
         problems.append("Q250 OTA validation needs at least three GOPs")
     if settings.mode == "Q250" and settings.rx_source == settings.tx_backend:
@@ -196,7 +199,11 @@ def install_validation(window, app, config):
         window.tx.cancel()
         if window.tx._thread is not None:
             window.tx._thread.join(timeout=8)
-        video = window.rx.engine._received_video()
+        video, audio, audio_rate = window.rx.engine._received_media()
+        if window.settings.waveform_mode == "q250_av":
+            state["audio_frames"] = len(audio) if audio is not None else 0
+            state["audio_channels"] = audio.shape[1] if audio is not None else 0
+            state["audio_rate"] = audio_rate
         state.update(
             gops=window.rx.engine.state.gops,
             tx_phase=window.tx.engine.state.phase.value,
@@ -235,6 +242,9 @@ def install_validation(window, app, config):
             and state["gops"] == window.settings.gops
             and state["tx_phase"] == "done"
             and displayed
+            and (window.settings.waveform_mode != "q250_av"
+                 or (state["audio_channels"] == 2 and state["audio_rate"] == 48000
+                     and state["audio_frames"] == window.settings.gops * 12000))
             and state.get("correct_chronology", False)
             and min(state.get("latent_cosines", [0])) > 0.8
         )

@@ -139,6 +139,34 @@ RELEASE_RUNTIME_FILES = {
         },
     },
 }
+Q250_AUDIO_MODE = "Q250_AUDIO"
+Q250_AUDIO_MANIFEST = "q250-audio.json"
+Q250_AUDIO_SUBDIR = "q250-audio"
+HF_Q250_AUDIO_REPO = "AETV/Q250-Audio"
+HF_Q250_AUDIO_REVISION = "1c86f7cee2889c6d9a314d5d758cea16cf9e512f"
+Q250_AUDIO_RUNTIME_FILES = {
+    "q250-audio.json": {
+        "bytes": 232,
+        "sha256": "6014641d95f82a25223eed94ced3bcbe02f2e529372e13cc8a04301621785c49",
+    },
+    "jscc-encode.onnx": {
+        "bytes": 137081452,
+        "sha256": "12503ae0ab8487d78216037a291745be41c7539894b27b8b6dc73db39bc3fbc0",
+    },
+    "jscc-decode.onnx": {
+        "bytes": 149096132,
+        "sha256": "7905ac8c1a3af12d65cc7b8ef20d55e2637a7c034c16deda55c119c78e24a5e0",
+    },
+    "vae-encode.onnx": {
+        "bytes": 414325139,
+        "sha256": "a73fef407c5b050d40436219bec27df9060c97c37b106b3fecbf09eebdcd371a",
+    },
+    "vae-decode.onnx": {
+        "bytes": 254928530,
+        "sha256": "442f9e2c48651765994d12109033b9fca5c65bebb5c68d49e8a12b818464c95a",
+    },
+}
+
 # Immutable Hub commit containing both checksum-pinned runtime bundles.
 HF_RUNTIME_REVISION = "a812f2c573fd37da0a4686a03a029c0fd39bb798"
 _DOWNLOAD_LOCK = threading.Lock()
@@ -182,7 +210,8 @@ def model_cache_dir() -> Path:
 
 def runtime_bundle_bytes(mode: str) -> int:
     """Return the total download size of a mode's ONNX runtime bundle."""
-    return sum(int(item["bytes"]) for item in RELEASE_RUNTIME_FILES[mode].values())
+    files = Q250_AUDIO_RUNTIME_FILES if mode == Q250_AUDIO_MODE else RELEASE_RUNTIME_FILES[mode]
+    return sum(int(item["bytes"]) for item in files.values())
 
 
 def _model_roots() -> list[Path]:
@@ -205,10 +234,19 @@ def _model_roots() -> list[Path]:
 
 def _valid_release_runtime(mode: str) -> tuple[Path | None, bool]:
     """Return a verified manifest and whether any corrupt/incomplete files exist."""
-    files = RELEASE_RUNTIME_FILES[mode]
-    manifest_name = next(name for name in files if name.endswith(".runtime.json"))
+    roots = _model_roots()
+    audio = mode == Q250_AUDIO_MODE
+    if audio:
+        files = Q250_AUDIO_RUNTIME_FILES
+        manifest_name = Q250_AUDIO_MANIFEST
+        roots = [folder for root in roots for folder in (root / Q250_AUDIO_SUBDIR, root)]
+    else:
+        files = RELEASE_RUNTIME_FILES[mode]
+        manifest_name = next(name for name in files if name.endswith(".runtime.json"))
     found_invalid = False
-    for root in _model_roots():
+    for root in roots:
+        if audio and (root / manifest_name).is_symlink():
+            root = (root / manifest_name).resolve().parent
         if not any((root / name).exists() for name in files):
             continue
         valid = True
@@ -254,12 +292,12 @@ def inspect_release_model(mode: str) -> ReleaseModelStatus:
     Source installations may also use a checksum-valid native checkpoint when
     PyTorch is available.
     """
-    if mode not in RELEASE_RUNTIME_FILES or mode not in RELEASE_CHECKPOINTS:
+    if mode != Q250_AUDIO_MODE and (mode not in RELEASE_RUNTIME_FILES or mode not in RELEASE_CHECKPOINTS):
         return ReleaseModelStatus(mode, False, problem="no release model is published")
     runtime, invalid_runtime = _valid_release_runtime(mode)
     if runtime is not None:
         return ReleaseModelStatus(mode, True, runtime, "ONNX Runtime")
-    checkpoint, invalid_checkpoint = _valid_release_checkpoint(mode)
+    checkpoint, invalid_checkpoint = (None, False) if mode == Q250_AUDIO_MODE else _valid_release_checkpoint(mode)
     if checkpoint is not None:
         return ReleaseModelStatus(mode, True, checkpoint, "PyTorch")
     problem = (
@@ -341,13 +379,22 @@ def download_runtime_bundle(
     destination: Path | None = None,
     progress: DownloadProgress | None = None,
 ) -> Path:
-    """Download and verify one mode's ONNX manifest and graph pair."""
-    try:
-        files = RELEASE_RUNTIME_FILES[mode]
-    except KeyError as exc:
-        raise FileNotFoundError(f"no downloadable runtime model is published for {mode}") from exc
-    target_dir = Path(destination or model_cache_dir()).expanduser()
-    manifest_name = next(name for name in files if name.endswith(".runtime.json"))
+    """Download and verify the selected ONNX runtime bundle."""
+    if mode == Q250_AUDIO_MODE:
+        manifest_name = Q250_AUDIO_MANIFEST
+        files = {name: info for name, info in Q250_AUDIO_RUNTIME_FILES.items() if name != manifest_name}
+        files[manifest_name] = Q250_AUDIO_RUNTIME_FILES[manifest_name]
+        repo, revision = HF_Q250_AUDIO_REPO, HF_Q250_AUDIO_REVISION
+        default_dir = model_cache_dir() / Q250_AUDIO_SUBDIR
+    else:
+        try:
+            files = RELEASE_RUNTIME_FILES[mode]
+        except KeyError as exc:
+            raise FileNotFoundError(f"no downloadable runtime model is published for {mode}") from exc
+        manifest_name = next(name for name in files if name.endswith(".runtime.json"))
+        repo, revision = HF_MODEL_REPO, HF_MODE_REVISIONS.get(mode, HF_RUNTIME_REVISION)
+        default_dir = model_cache_dir()
+    target_dir = Path(destination or default_dir).expanduser()
     total_bytes = runtime_bundle_bytes(mode)
 
     with _DOWNLOAD_LOCK:
@@ -372,8 +419,8 @@ def download_runtime_bundle(
                 f".{target.name}.{os.getpid()}.{threading.get_ident()}.download"
             )
             url = (
-                f"https://huggingface.co/{HF_MODEL_REPO}/resolve/"
-                f"{quote(HF_MODE_REVISIONS.get(mode, HF_RUNTIME_REVISION), safe='')}/{quote(filename)}?download=true"
+                f"https://huggingface.co/{repo}/resolve/"
+                f"{quote(revision, safe='')}/{quote(filename)}?download=true"
             )
             digest = hashlib.sha256()
             downloaded = 0
@@ -428,7 +475,7 @@ def download_runtime_bundle(
                     progress(completed_bytes, total_bytes, f"Verified {filename}")
             except (OSError, urllib.error.URLError) as exc:
                 raise RuntimeError(
-                    f"could not download the {mode} runtime model from {HF_MODEL_REPO}: {exc}"
+                    f"could not download the {mode} runtime model from {repo}: {exc}"
                 ) from exc
             finally:
                 temporary.unlink(missing_ok=True)

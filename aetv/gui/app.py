@@ -86,6 +86,7 @@ def _rx_runtime_config(settings: StationSettings) -> tuple:
         settings.audio_input,
         getattr(settings, "audio_playback_output", ""),
         getattr(settings, "waveform_mode", "video"),
+        getattr(settings, "q250_audio_model", ""),
         settings.flex_host,
         settings.flex_power,
         settings.freq_mhz,
@@ -105,7 +106,7 @@ def _configure_waterfall(waterfall, settings: StationSettings) -> None:
     """Apply the composite display while tolerating simple UI adapters."""
     try:
         waterfall.set_mode(
-            settings.mode, getattr(settings, "waveform_mode", "video") == "analog_av"
+            settings.mode, getattr(settings, "waveform_mode", "video") != "video"
         )
     except TypeError:
         waterfall.set_mode(settings.mode)
@@ -568,7 +569,7 @@ class MainWindow(QMainWindow):
         if not codec_changed:
             self._log(
                 f"{self.settings.mode} A/V transport enabled"
-                if self.settings.waveform_mode == "analog_av"
+                if self.settings.waveform_mode != "video"
                 else "video-only transport enabled"
             )
             if self.rx.listening():
@@ -618,7 +619,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_station_label(self) -> None:
         backend = self.settings.cat_backend if not self.settings.audio_only else "audio-only"
-        mode_label = f"{self.settings.mode} A/V" if self.settings.waveform_mode == "analog_av" else self.settings.mode
+        mode_label = f"{self.settings.mode} A/V" if self.settings.waveform_mode != "video" else self.settings.mode
         self.station_label.setText(f"  {self.settings.callsign}  {mode_label}  ")
         if backend == "none":
             self.rig_label.setText("CAT off")

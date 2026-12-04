@@ -750,10 +750,15 @@ def record_audio(
 
 
 class AudioPlaybackStream:
-    """A persistent mono output used for received analog program audio."""
+    """A persistent output for received program audio."""
 
-    def __init__(self, rate: int, device: str | int | None = None):
+    def __init__(self, rate: int, device: str | int | None = None, *, channels: int = 1,
+                 startup_buffer_s: float = 0.0):
         self._rate = int(rate)
+        if channels not in {1, 2}:
+            raise ValueError("output channels must be 1 or 2")
+        self._channels = channels
+        self._startup_buffer_samples = max(0, round(startup_buffer_s * self._rate))
         self._device = device
         self._queue: queue.Queue = queue.Queue(maxsize=20)
         self._lock = threading.Lock()
@@ -770,6 +775,7 @@ class AudioPlaybackStream:
         self._thread.start()
 
     def _chunks(self):
+        startup = self._startup_buffer_samples
         while not self._stop.is_set():
             try:
                 item = self._queue.get_nowait()
@@ -777,18 +783,26 @@ class AudioPlaybackStream:
                 # Keep the endpoint clock running between decoded GOPs and
                 # during RF fades. Starving the blocking device stream made
                 # ALSA/Pulse repeatedly restart with seconds of extra delay.
-                silence = np.zeros(max(1, self._rate // 50), np.float32)
+                silence = np.zeros((max(1, self._rate // 50), self._channels), np.float32)
                 self.health["idle_samples"] += len(silence)
-                yield silence
+                yield silence[:, 0] if self._channels == 1 else silence
                 continue
             if item is self._sentinel:
                 return
             samples, on_start = item
+            # Start the program behind the live decoder so ordinary arrival
+            # jitter does not insert silence at one-second word boundaries.
+            while startup and not self._stop.is_set():
+                count = min(startup, max(1, self._rate // 50))
+                startup -= count
+                self.health["idle_samples"] += count
+                silence = np.zeros((count, self._channels), np.float32)
+                yield silence[:, 0] if self._channels == 1 else silence
             with self._lock:
                 self._queued_samples -= len(samples)
             if on_start is not None:
                 on_start()
-            yield samples
+            yield samples[:, 0] if self._channels == 1 else samples
 
     def _run(self) -> None:
         try:
@@ -797,6 +811,7 @@ class AudioPlaybackStream:
                 self._rate,
                 device=self._device,
                 should_stop=self._stop.is_set,
+                channels=self._channels,
             )
         except Exception as error:
             self._error = error
@@ -806,7 +821,7 @@ class AudioPlaybackStream:
             raise self._error
         if self._stop.is_set():
             return False
-        samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+        samples = np.asarray(audio, dtype=np.float32).reshape(-1, self._channels)
         if samples.size:
             with self._lock:
                 # A blocked/disconnected audio endpoint must never block RF

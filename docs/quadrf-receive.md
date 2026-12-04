@@ -106,3 +106,27 @@ opening a radio. To measure the local card, run
 `AETV-Benchmark.exe --mode Q250 --device dml --warmup 2 --repeats 12`.
 One Q250 GOP is 250 ms. Full-duplex codec headroom is 250 ms divided by
 encode-plus-decode time. The radio, demodulator and display take additional time.
+
+## Q250 A/V
+
+Select **Q250 A/V** to send the Q250 picture with 48 kHz stereo program audio.
+Both stations must select Q250 A/V. It uses its own beacon mode and a 250 kHz
+RF allocation, including the tracking pilot. The audio occupies 25 carriers
+split across the two edges of the 192 kHz picture. Video GOPs remain 250 ms.
+
+Use the Q250 video model and install **Q250 stereo audio** in **File →
+Model Manager**. Model Manager downloads and verifies the separate
+[Q250 audio bundle](https://huggingface.co/AETV/Q250-Audio). For manual
+installation, keep all four ONNX files next to `q250-audio.json` and select
+that manifest in **Settings → Station → Q250 audio model**. Audio inference
+uses the video runtime's compute device.
+
+Video files use their program track. Webcam and screen sources use the
+selected microphone and send the mono input to both stereo channels. The
+receiver plays audio and presents its corresponding picture in one-second
+blocks. Saved MP4s retain stereo. The decoder uses one audio word of
+lookahead and a short playout buffer to absorb inference and reception jitter.
+
+To export the bundle from the stereo JSCC training checkpoints, run
+`python -m scripts.export_q250_audio --help` from a source checkout with
+the training dependencies and `diffusers` with KVAE Audio support.

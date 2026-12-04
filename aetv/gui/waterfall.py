@@ -118,7 +118,10 @@ class Waterfall(QWidget):
 
     def set_mode(self, mode_name: str, composite: bool = False) -> None:
         mode = AETV_MODES[mode_name]
-        if composite:
+        if composite and mode_name == "Q250":
+            self._fs = mode.geometry.fs
+            self._band_lo, self._band_hi = -124_000, 126_000
+        elif composite:
             profile = composite_profile(mode_name)
             self._fs = profile.fs
             self._band_lo, self._band_hi = 0.0, profile.bandwidth_hz

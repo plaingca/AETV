@@ -23,6 +23,7 @@ from .quadrf_sync import (
 )
 from .quadrf_waveform import (
     QUADRF_FS, QUADRF_GOP_SAMPLES, QUADRF_NCP, QUADRF_NFFT, QUADRF_NSYM, QUADRF_TOTAL_SYMS,
+    Q250_AUDIO_VALUES, Q250_AV_NOISE_BINS, Q250_AV_PILOT_HZ,
 )
 from .sdr import open_pluto, rtl_iq_to_complex, start_rtl_iq, stop_pluto_tx
 from .soapy_remote import QuadRF, RX, TX
@@ -56,7 +57,7 @@ class ReceivedGop:
     pilot_evm_pct: float = float("nan")
 
 
-def _gop(iq, first, step):
+def _gop(iq, first, step, audio=False):
     positions = first + np.arange(QUADRF_GOP_SAMPLES) * step / QUADRF_GOP_SAMPLES
     margin = len(_CHANNEL_TAPS) // 2 + 2
     lo = max(0, math.floor(first) - margin)
@@ -80,14 +81,14 @@ def _gop(iq, first, step):
     tail = symbols[:, :, QUADRF_NFFT + 4:]
     residual = np.angle(np.vdot(cp, tail)) * QUADRF_FS / (2 * np.pi * QUADRF_NFFT)
     fitted = _mix(fitted, residual, QUADRF_FS)
-    return combine_quadrf_channels(fitted)
+    return combine_quadrf_channels(fitted, noise_bins=Q250_AV_NOISE_BINS) if audio else combine_quadrf_channels(fitted)
 
 
-def _guard_offsets(iq, center, radius, limit):
+def _guard_offsets(iq, center, radius, limit, pilot_hz=PILOT_HZ):
     segment = iq[:, -65536:]
     window = np.hanning(segment.shape[-1]).astype(np.float32)
     power = np.sum(np.abs(fft.fft(segment * window, axis=-1))**2, axis=0)
-    offsets = fft.fftfreq(segment.shape[-1], 1 / BASE_RATE) - PILOT_HZ
+    offsets = fft.fftfreq(segment.shape[-1], 1 / BASE_RATE) - pilot_hz
     # The tuner LO is offset from the channel. A guard pilot at channel DC
     # is legitimate (e.g. independent 5.8 GHz oscillators at -110 kHz).
     candidates = np.flatnonzero(np.abs(offsets - center) <= radius)
@@ -97,7 +98,7 @@ def _guard_offsets(iq, center, radius, limit):
     strengths = power[candidates].copy()
     # A narrow DC spur can outrank the adjacent real pilot on QuadRF.
     # Keep DC as a fallback without masking pilots several kHz away.
-    dc = np.abs(offsets[candidates] + PILOT_HZ) <= max(80, 2 * BASE_RATE / segment.shape[-1])
+    dc = np.abs(offsets[candidates] + pilot_hz) <= max(80, 2 * BASE_RATE / segment.shape[-1])
     dc_candidate = np.any(strengths[dc] >= 15 * floor)
     strengths[dc] = 0
     found = []
@@ -109,11 +110,11 @@ def _guard_offsets(iq, center, radius, limit):
         found.append(offset)
         strengths[np.abs(offsets[candidates] - offset) <= 1400] = 0
     if dc_candidate:
-        found.append(-PILOT_HZ)
+        found.append(-pilot_hz)
     return found
 
 
-def _channel_pilot(iq, center=None):
+def _channel_pilot(iq, center=None, pilot_hz=PILOT_HZ):
     """Locate the occupied OFDM band, then measure its upper guard tone."""
     # Several short spectra preserve a wandering pilot that spreads over
     # hundreds of bins in one long FFT. Remove channel DC for this estimate
@@ -133,7 +134,8 @@ def _channel_pilot(iq, center=None):
         centers = centers[usable]
         envelope = np.log(np.maximum(np.median(power.reshape(-1, 16), axis=1)[usable], 1e-12))
         trials = np.arange(-124000, 124001, 4000)
-        occupied = (abs(centers - trials[:, None]) <= 96000).astype(np.float32)
+        edge = 124000 if pilot_hz == Q250_AV_PILOT_HZ else 96000
+        occupied = (abs(centers - trials[:, None]) <= edge).astype(np.float32)
         model = occupied - occupied.mean(axis=1, keepdims=True)
         scores = (model @ envelope) / np.sum(model**2, axis=1)
         best = np.argmax(scores)
@@ -141,7 +143,7 @@ def _channel_pilot(iq, center=None):
             return None
         center = trials[best]
         radius = 18000
-    offsets = hz - PILOT_HZ
+    offsets = hz - pilot_hz
     band = abs(offsets) <= 125000 if acquiring else np.ones(size, bool)
     candidates = np.flatnonzero((abs(offsets - center) < radius) & band)
     if not candidates.size:
@@ -155,8 +157,8 @@ def _channel_pilot(iq, center=None):
     return float(np.average(offsets[local], weights=weight))
 
 
-def _center_channel(iq, offset):
-    pilot = abs(offset + PILOT_HZ)
+def _center_channel(iq, offset, pilot_hz=PILOT_HZ):
+    pilot = abs(offset + pilot_hz)
     if 150 < pilot < 6000:
         # A strong stationary spur at nominal RF can sit just beside the
         # wandering guard pilot. Reject it before extracting common phase.
@@ -186,7 +188,9 @@ def _prefix_metric(iq):
 
 class LiveQ250:
     """Acquire three pilot-timed GOPs, corroborate counters, then track each GOP."""
-    def __init__(self, channels):
+    def __init__(self, channels, *, audio=False):
+        self.audio = audio
+        self.pilot_hz = Q250_AV_PILOT_HZ if audio else PILOT_HZ
         self.buffer = np.empty((channels, 0), np.complex64)
         self.history = np.empty((channels, 0), np.complex64)
         self.next = None
@@ -203,8 +207,8 @@ class LiveQ250:
         low = max(0, center // 2 - 24)
         window = metric[low:center // 2 + 25]
         start = 2 * (low + int(np.argmax(window)))
-        fitted = _gop(iq, start, step)
-        beacons = decode_quadrf_beacons(fitted[None], diversity=True, counter_offset=counter)
+        fitted = _gop(iq, start, step, self.audio)
+        beacons = decode_quadrf_beacons(fitted[None], diversity=True, counter_offset=counter, audio=self.audio)
         if any(b["counter"] == counter and b["callsign"] == callsign for b in beacons):
             timing = window.max() / max(1e-12, np.median(metric))
             return start, fitted, timing
@@ -213,12 +217,12 @@ class LiveQ250:
     def _track_gop(self, window, center, step, counter, callsign, cfo):
         # The guard can drift between GOPs on independent 5.8 GHz PLLs.
         # Accept a local carrier update only with the expected counter and call.
-        estimate = _channel_pilot(window, cfo)
-        offsets = [estimate] if estimate is not None else _guard_offsets(window, cfo, 1800, 1)
+        estimate = _channel_pilot(window, cfo, self.pilot_hz)
+        offsets = [estimate] if estimate is not None else _guard_offsets(window, cfo, 1800, 1, self.pilot_hz)
         drift = [(offset + cfo) / 2 for offset in offsets[:1]]
         for offset in dict.fromkeys((*drift, cfo)):
-            shifted = _center_channel(window, offset)
-            for corrected in (_pilot_correct(shifted, BASE_RATE), shifted):
+            shifted = _center_channel(window, offset, self.pilot_hz)
+            for corrected in (_pilot_correct(shifted, BASE_RATE, self.pilot_hz), shifted):
                 verified = self._verified_gop(corrected, center, step, counter, callsign)
                 if verified is not None:
                     return (*verified, offset)
@@ -226,7 +230,7 @@ class LiveQ250:
 
     def _search(self):
         data = self.buffer
-        estimate = _channel_pilot(data)
+        estimate = _channel_pilot(data, pilot_hz=self.pilot_hz)
         if estimate is None and _prefix_metric(data) < 3.5:
             self.quiet_sweeps += 1
             # Occasionally run the full search for weak or guardless signals.
@@ -234,15 +238,15 @@ class LiveQ250:
                 return []
         else:
             self.quiet_sweeps = 0
-        offsets = _guard_offsets(data, 0., 125_000, 4)
+        offsets = _guard_offsets(data, 0., 125_000, 4, self.pilot_hz)
         if estimate is not None:
             offsets.insert(0, estimate)
         # Keep older samples for recovering preceding counters, while
         # limiting the timing sweep to the most recent four GOPs.
         sweep_start = data.shape[-1] - 4 * _GOP
         for offset in dict.fromkeys((*offsets, 0.)):
-            shifted = _center_channel(data[:, sweep_start:], offset)
-            candidates = (_pilot_correct(shifted, BASE_RATE), shifted) if offset in offsets else (shifted,)
+            shifted = _center_channel(data[:, sweep_start:], offset, self.pilot_hz)
+            candidates = (_pilot_correct(shifted, BASE_RATE, self.pilot_hz), shifted) if offset in offsets else (shifted,)
             for adjusted in candidates:
                 try:
                     start, rate, timing, _ = acquire_quadrf_timing(adjusted[:, ::2], 3)
@@ -252,8 +256,8 @@ class LiveQ250:
                 step = _GOP * rate / QUADRF_FS
                 if start < -0.5 or start + 3 * step - 2 >= adjusted.shape[-1]:
                     continue
-                gops = np.stack([_gop(adjusted, start + index * step, step) for index in range(3)])
-                beacons = decode_quadrf_beacons(gops, diversity=True)
+                gops = np.stack([_gop(adjusted, start + index * step, step, self.audio) for index in range(3)])
+                beacons = decode_quadrf_beacons(gops, diversity=True, audio=self.audio)
                 for first, second in zip(beacons, beacons[1:]):
                     a, b = int(first["gop"]), int(second["gop"])
                     count = (int(first["counter"]) - a) & MAX_FRAME_COUNTER
@@ -567,13 +571,13 @@ def capture_q250(settings, cancel, receive_gop, preview, health):
         converter = _Downconverter(channels, rate, offset + center)
         preview.fs = rate
         preview.lo_hz = preview.frequency_hz - offset
-        decoder = LiveQ250(channels)
+        decoder = LiveQ250(channels, audio=settings.waveform_mode == "q250_av")
         preroll = None
         health["captured_iq_samples"] = 0
         for block in blocks:
             if block is None:
                 health["source_discontinuities"] += 1
-                decoder = LiveQ250(channels)
+                decoder = LiveQ250(channels, audio=settings.waveform_mode == "q250_av")
                 preroll = None
                 converter = _Downconverter(channels, rate, offset + center)
                 continue
@@ -592,8 +596,9 @@ def capture_q250(settings, cancel, receive_gop, preview, health):
                 receive_gop(gop)
 
 
-def _modulated_gops(latents, callsign, level, *, preroll=False, min_gops=1):
-    pilot = (0.35 * np.exp(2j * np.pi * (PILOT_HZ / QUADRF_FS)
+def _modulated_gops(latents, callsign, level, *, preroll=False, min_gops=1, audio=False):
+    pilot_hz = Q250_AV_PILOT_HZ if audio else PILOT_HZ
+    pilot = (0.35 * np.exp(2j * np.pi * (pilot_hz / QUADRF_FS)
                            * np.arange(QUADRF_GOP_SAMPLES))).astype(np.complex64)
     latents = iter(latents)
     first = next(latents, None)
@@ -603,8 +608,11 @@ def _modulated_gops(latents, callsign, level, *, preroll=False, min_gops=1):
     lead = _PREROLL_GOPS if preroll else 0
 
     def modulate(latent, counter):
-        iq = add_quadrf_beacons(modulate_q250(latent), diversity=True,
-                                counter_offset=counter, callsign=callsign)[0]
+        picture, sound = latent if audio else (latent, None)
+        if audio and counter < 0:
+            sound = np.zeros(Q250_AUDIO_VALUES, dtype=np.float32)
+        iq = add_quadrf_beacons(modulate_q250(picture, audio=sound), diversity=True,
+                                counter_offset=counter, callsign=callsign, audio=audio)[0]
         iq += pilot
         iq *= level / max(float(np.max(np.abs(iq))), 1e-8)
         return iq
@@ -618,8 +626,8 @@ def _modulated_gops(latents, callsign, level, *, preroll=False, min_gops=1):
     yield np.zeros(QUADRF_FS // 4, np.complex64)
 
 
-def make_burst(latents, callsign, level, *, preroll=False):
-    return np.concatenate(list(_modulated_gops(latents, callsign, level, preroll=preroll)))
+def make_burst(latents, callsign, level, *, preroll=False, audio=False):
+    return np.concatenate(list(_modulated_gops(latents, callsign, level, preroll=preroll, audio=audio)))
 
 
 def _radio_blocks(chunks, rate, offset, size):
@@ -662,7 +670,7 @@ def _tx_chunks(latents, settings, cancel):
     def produce():
         try:
             for chunk in _modulated_gops(latents, settings.callsign, settings.tx_level,
-                                         preroll=True, min_gops=3):
+                                         preroll=True, min_gops=3, audio=settings.waveform_mode == "q250_av"):
                 while not cancel.is_set():
                     try:
                         pending.put(chunk, timeout=0.05)
