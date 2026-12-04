@@ -30,6 +30,38 @@ def test_q250_radio_panel_and_validation_accept_measured_carrier_offset():
         panel.close()
 
 
+@pytest.mark.parametrize("frequency", [144.500, 441.650])
+def test_q250_gui_applies_pluto_to_rtl_frequency_and_keeps_listening(monkeypatch, frequency):
+    from aetv.gui import app
+
+    settings = StationSettings(mode="Q250", tx_backend="pluto", rx_source="rtlsdr")
+    saved, actions, status = [], [], []
+    panel = RadioPanel(settings)
+    listening = False
+    window = SimpleNamespace(
+        settings=settings, radio=panel, _log=lambda _: None,
+        tx=SimpleNamespace(transmitting=lambda: False, emulating=lambda: False,
+                           allow_transmit=lambda: actions.append("transmit")),
+        rx=SimpleNamespace(source=SimpleNamespace(currentData=lambda: "rtlsdr"),
+                           status=SimpleNamespace(setText=status.append), listening=lambda: listening,
+                           stop=lambda: actions.append("stop receive")),
+    )
+    monkeypatch.setattr(app, "save_settings", lambda config: saved.append(config.sdr_frequency_mhz))
+    panel.applyRequested.connect(lambda values: app.MainWindow._apply_rf_settings(window, values))
+    try:
+        panel.frequency.setValue(frequency)
+        panel.apply.click()
+        assert saved == [frequency]
+        assert not status
+        listening = True
+        app.MainWindow._on_tx_started(window)
+        assert actions == ["transmit"]
+        settings.rx_source = "quadrf"
+        assert any("QuadRF frequency" in error for error in settings.validate(radio_tx=False))
+    finally:
+        panel.close()
+
+
 @pytest.mark.parametrize("backend", ["flex", "hamlib", "rigctld"])
 def test_hf_selector_emits_dial_without_overwriting_sdr(backend):
     panel = RadioPanel(StationSettings(cat_backend=backend, freq_mhz=7.088))

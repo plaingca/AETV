@@ -229,7 +229,7 @@ BAND_A = AETVBandGeometry(
     fs=48000,
 )
 
-# Q250 is the 5.8 GHz QuadRF narrowband IQ waveform (256 kSps baseband,
+# Q250 is the H3 video IQ waveform (256 kSps baseband,
 # 96 active subcarriers, 192 kHz OBW99, 250 ms GOP, 19,056 JSCC latents/GOP).
 BAND_Q250_GEOM = AETVBandGeometry(
     name="Q250", carriers=96, carrier0_hz=-96000, fcenter_hz=0,
@@ -404,7 +404,7 @@ AETV_MODES["AC16"] = AETVModeSpec(
 AETV_MODES["Q250"] = AETVModeSpec(
     name="Q250", index=13, band="Q250", width=512, height=288, fps=16.0,
     gop_frames=4, latents_per_gop=19056, causal=True,
-    description="H3-QuadRF 5.8 GHz: 512x288 @ 16 fps, 192 kHz narrowband IQ",
+    description="H3 video: 512x288 @ 16 fps, 192 kHz video bandwidth",
 )
 
 # Modes with pinned, checksum-verified release checkpoints. Historical modes

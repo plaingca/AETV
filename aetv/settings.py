@@ -19,6 +19,8 @@ from .hfchannel import CHANNEL_PROFILES
 from .kiwi import normalize_kiwi_host
 
 CALLSIGN_RE = re.compile(r"^[A-Z0-9/]{1,8}$")
+Q250_TX_BACKENDS = frozenset({"pluto", "quadrf"})
+Q250_RX_SOURCES = frozenset({"pluto", "quadrf", "rtlsdr"})
 
 
 def config_dir() -> Path:
@@ -178,10 +180,10 @@ class StationSettings:
             if radio_tx and self.tx_backend == "audio" and self.cat_backend == "flex" and self.flex_native_audio:
                 problems.append("AC16 A/V exceeds native Flex audio bandwidth; use SDR or a 48 kHz soundcard")
         if self.mode == "Q250":
-            if radio_tx and self.tx_backend not in {"pluto", "quadrf"}:
+            if radio_tx and self.tx_backend not in Q250_TX_BACKENDS:
                 problems.append("Q250 transmit requires PlutoSDR or QuadRF")
-            if receive and self.rx_source not in {"pluto", "quadrf"}:
-                problems.append("Q250 receive requires PlutoSDR or QuadRF")
+            if receive and self.rx_source not in Q250_RX_SOURCES:
+                problems.append("Q250 receive requires PlutoSDR, RTL-SDR or QuadRF")
         for active, host, gain, label in (
             (radio_tx and self.tx_backend == "quadrf", self.quadrf_tx_host, self.quadrf_tx_gain, "transmit"),
             (receive and self.rx_source == "quadrf", self.quadrf_rx_host, self.quadrf_rx_gain, "receive"),
