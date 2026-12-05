@@ -143,7 +143,11 @@ Q250_AUDIO_MODE = "Q250_AUDIO"
 Q250_AUDIO_MANIFEST = "q250-audio.json"
 Q250_AUDIO_SUBDIR = "q250-audio"
 HF_Q250_AUDIO_REPO = "AETV/Q250-Audio"
-HF_Q250_AUDIO_REVISION = "1c86f7cee2889c6d9a314d5d758cea16cf9e512f"
+HF_Q250_AUDIO_REVISION = "81ad6934f50f90ca9b91a82f7dc351b52c0457f4"
+Q250_AUDIO_LEGACY_DECODER = {
+    "bytes": 254928530,
+    "sha256": "442f9e2c48651765994d12109033b9fca5c65bebb5c68d49e8a12b818464c95a",
+}
 Q250_AUDIO_RUNTIME_FILES = {
     "q250-audio.json": {
         "bytes": 232,
@@ -162,8 +166,8 @@ Q250_AUDIO_RUNTIME_FILES = {
         "sha256": "a73fef407c5b050d40436219bec27df9060c97c37b106b3fecbf09eebdcd371a",
     },
     "vae-decode.onnx": {
-        "bytes": 254928530,
-        "sha256": "442f9e2c48651765994d12109033b9fca5c65bebb5c68d49e8a12b818464c95a",
+        "bytes": 254928484,
+        "sha256": "ad6eef857c0995b261c18ac22b1423de1689073ddeacab0100e846e9c1881b18",
     },
 }
 
@@ -252,17 +256,24 @@ def _valid_release_runtime(mode: str) -> tuple[Path | None, bool]:
         valid = True
         for filename, expected in files.items():
             path = root / filename
-            if (
-                not path.is_file()
-                or path.stat().st_size != expected["bytes"]
-                or sha256_file(path) != expected["sha256"]
-            ):
+            if not installed_runtime_file_matches(mode, path, expected, verify_hash=True):
                 valid = False
                 found_invalid = True
                 break
         if valid:
             return (root / manifest_name).resolve(), found_invalid
     return None, found_invalid
+
+
+def installed_runtime_file_matches(mode: str, path: Path, expected: dict, *, verify_hash: bool) -> bool:
+    if not path.is_file():
+        return False
+    size = path.stat().st_size
+    # The 0.1.29 decoder is still usable. DirectML adapts it in memory,
+    # while explicit downloads always verify against the current revision.
+    if mode == Q250_AUDIO_MODE and path.name == "vae-decode.onnx" and size == Q250_AUDIO_LEGACY_DECODER["bytes"]:
+        expected = Q250_AUDIO_LEGACY_DECODER
+    return size == expected["bytes"] and (not verify_hash or sha256_file(path) == expected["sha256"])
 
 
 def _valid_release_checkpoint(mode: str) -> tuple[Path | None, bool]:

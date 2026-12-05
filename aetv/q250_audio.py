@@ -1,5 +1,6 @@
 """ONNX inference and fixed-duration stereo words for live Q250 A/V."""
 
+from contextlib import nullcontext
 from itertools import islice
 import json
 from pathlib import Path
@@ -19,7 +20,10 @@ LATENT_FRAMES = 50
 
 
 def audio_manifest(configured: str):
-    from .codec import Q250_AUDIO_MANIFEST, Q250_AUDIO_RUNTIME_FILES, Q250_AUDIO_SUBDIR, _model_roots
+    from .codec import (
+        Q250_AUDIO_MANIFEST, Q250_AUDIO_MODE, Q250_AUDIO_RUNTIME_FILES, Q250_AUDIO_SUBDIR,
+        _model_roots, installed_runtime_file_matches,
+    )
 
     if configured:
         path = Path(configured).expanduser()
@@ -31,8 +35,8 @@ def audio_manifest(configured: str):
             path = folder / Q250_AUDIO_MANIFEST
             if path.is_file():
                 manifest = path.resolve()
-                files = [(manifest.with_name(name), info["bytes"]) for name, info in Q250_AUDIO_RUNTIME_FILES.items()]
-                if all(file.is_file() and file.stat().st_size == size for file, size in files):
+                if all(installed_runtime_file_matches(Q250_AUDIO_MODE, manifest.with_name(name), info, verify_hash=False)
+                       for name, info in Q250_AUDIO_RUNTIME_FILES.items()):
                     return manifest
     raise FileNotFoundError("Install Q250 stereo audio in File > Model Manager before using Q250 A/V")
 
@@ -40,7 +44,7 @@ def audio_manifest(configured: str):
 class Q250AudioCodec:
     """A direction-specific model pair with the same provider as Q250 video."""
 
-    def __init__(self, manifest: Path, device: str, *, encode: bool):
+    def __init__(self, manifest: Path, device: str, *, encode: bool, inference_lock=None):
         import onnxruntime as ort
 
         payload = json.loads(manifest.read_text(encoding="utf-8"))
@@ -50,6 +54,7 @@ class Q250AudioCodec:
             "cuda": "CUDAExecutionProvider", "dml": "DmlExecutionProvider",
         }.get(device, "CPUExecutionProvider")
         options = ort.SessionOptions()
+        self._inference_lock = inference_lock if inference_lock is not None else nullcontext()
         options.intra_op_num_threads = 2
         options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         if provider == "DmlExecutionProvider":
@@ -63,7 +68,16 @@ class Q250AudioCodec:
 
         def load(name):
             path = manifest.with_name(payload["models"][name])
-            session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
+            graph = str(path)
+            if provider == "DmlExecutionProvider" and name == "vae-decode":
+                from .q250_directml import audio_decoder_for_directml
+
+                graph = audio_decoder_for_directml(path)
+                options.add_session_config_entry(
+                    "session.model_external_initializers_file_folder_path", str(path.parent)
+                )
+            with self._inference_lock:
+                session = ort.InferenceSession(graph, sess_options=options, providers=providers)
             if session.get_providers()[0] != provider:
                 raise RuntimeError(f"Q250 audio could not initialize {provider}")
             return session
@@ -78,10 +92,10 @@ class Q250AudioCodec:
             self.decode_symbols(symbols, symbols)
             self.synthesize(np.zeros((LATENT_CHANNELS, LATENT_FRAMES + 2 * LATENT_CONTEXT), np.float32))
 
-    @staticmethod
-    def _run(model, **inputs):
+    def _run(self, model, **inputs):
         values = {key: np.ascontiguousarray(value, dtype=np.float32) for key, value in inputs.items()}
-        result = model.run(None, values)[0][0]
+        with self._inference_lock:
+            result = model.run(None, values)[0][0]
         if not np.isfinite(result).all():
             raise RuntimeError("Q250 audio inference returned non-finite values")
         return result
