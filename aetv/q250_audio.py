@@ -20,7 +20,10 @@ LATENT_FRAMES = 50
 
 
 def audio_manifest(configured: str):
-    from .codec import Q250_AUDIO_MANIFEST, Q250_AUDIO_RUNTIME_FILES, Q250_AUDIO_SUBDIR, _model_roots
+    from .codec import (
+        Q250_AUDIO_MANIFEST, Q250_AUDIO_MODE, Q250_AUDIO_RUNTIME_FILES, Q250_AUDIO_SUBDIR,
+        _model_roots, installed_runtime_file_matches,
+    )
 
     if configured:
         path = Path(configured).expanduser()
@@ -32,8 +35,8 @@ def audio_manifest(configured: str):
             path = folder / Q250_AUDIO_MANIFEST
             if path.is_file():
                 manifest = path.resolve()
-                files = [(manifest.with_name(name), info["bytes"]) for name, info in Q250_AUDIO_RUNTIME_FILES.items()]
-                if all(file.is_file() and file.stat().st_size == size for file, size in files):
+                if all(installed_runtime_file_matches(Q250_AUDIO_MODE, manifest.with_name(name), info, verify_hash=False)
+                       for name, info in Q250_AUDIO_RUNTIME_FILES.items()):
                     return manifest
     raise FileNotFoundError("Install Q250 stereo audio in File > Model Manager before using Q250 A/V")
 

@@ -314,7 +314,7 @@ def test_q250_audio_installs_separately_from_video_and_uses_pinned_revision(tmp_
 
     mode = codec_module.Q250_AUDIO_MODE
     manifest_name = codec_module.Q250_AUDIO_MANIFEST
-    payloads = {manifest_name: b"manifest", "jscc-encode.onnx": b"audio encoder"}
+    payloads = {manifest_name: b"manifest", "jscc-encode.onnx": b"audio encoder", "vae-decode.onnx": b"decoder v2"}
     metadata = {name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                 for name, data in payloads.items()}
     monkeypatch.setattr(codec_module, "Q250_AUDIO_RUNTIME_FILES", metadata)
@@ -330,10 +330,25 @@ def test_q250_audio_installs_separately_from_video_and_uses_pinned_revision(tmp_
 
     monkeypatch.setattr(codec_module.urllib.request, "urlopen", fetch)
     manifest = download_runtime_bundle(mode)
-    assert calls == ["jscc-encode.onnx", manifest_name]
+    assert calls == ["jscc-encode.onnx", "vae-decode.onnx", manifest_name]
     assert manifest == (tmp_path / codec_module.Q250_AUDIO_SUBDIR / manifest_name).resolve()
     assert audio_manifest("") == codec_module.inspect_release_model(mode).path == manifest
     assert not (tmp_path / manifest_name).exists()
+    # Existing 0.1.29 caches still work offline; an explicit installation
+    # upgrades just the decoder under the same filename and manifest.
+    legacy = b"legacy decoder"
+    monkeypatch.setattr(codec_module, "Q250_AUDIO_LEGACY_DECODER", {
+        "bytes": len(legacy), "sha256": hashlib.sha256(legacy).hexdigest(),
+    })
+    decoder = manifest.with_name("vae-decode.onnx")
+    decoder.write_bytes(legacy)
+    assert audio_manifest("") == codec_module.inspect_release_model(mode).path == manifest
+    decoder.write_bytes(b"x" * len(legacy))
+    assert not codec_module.inspect_release_model(mode).installed
+    calls.clear()
+    assert download_runtime_bundle(mode) == manifest
+    assert calls == ["vae-decode.onnx"]
+    assert decoder.read_bytes() == payloads[decoder.name]
     (manifest.parent / "jscc-encode.onnx").write_bytes(b"broken")
     assert not codec_module.inspect_release_model(mode).installed
     with pytest.raises(FileNotFoundError, match="Model Manager"):
