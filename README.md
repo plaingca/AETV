@@ -14,7 +14,8 @@
 AETV sends moving color video over amateur-radio audio paths and direct SDR
 links. It uses a learned video codec and an OFDM waveform designed to fade
 gracefully as noise and multipath increase—more like analog television than
-an all-or-nothing video call.
+an all-or-nothing video call. **Q250 A/V** adds learned stereo audio to the
+direct-SDR picture link.
 
 The station app handles camera or file playback, reception, soundcards,
 FlexRadio network audio, CAT/PTT, public KiwiSDR monitoring, and local channel
@@ -28,7 +29,8 @@ simulation from one window.
 | **Wide 4 kHz** | Radios with a 4 kHz audio path | 192×108 at 6 fps | 4 kHz audio channel |
 | **Wide 8 kHz** | Higher-detail links through FlexRadio or other wide audio paths | 256×144 at 12 fps | 8 kHz occupied bandwidth, 24 kHz audio |
 | **AC16** | Wider video or audio/video SDR links | 256×144 at 10 fps | 16 kHz video or 20 kHz A/V |
-| **Q250 (H3)** | Live ScaleRF QuadRF and PlutoSDR links | 512×288 at 16 fps | 250 kHz I/Q channel |
+| **Q250 (H3)** | Live video over direct SDR | 512×288 at 16 fps | 250 kHz I/Q channel |
+| **Q250 A/V** | Live video with 48 kHz stereo JSCC audio | 512×288 at 16 fps | 250 kHz I/Q channel with 50 kHz split-edge audio |
 
 Select the same mode at both stations.
 
@@ -36,15 +38,16 @@ Select the same mode at both stations.
 
 Q250 uses the **QuadRF H3** video model. You can link two QuadRFs or stream
 between a QuadRF and a PlutoSDR in either direction. The QuadRF receiver
-combines four antenna channels.
+combines four antenna channels. RTL-SDR is also supported for receive.
 
 1. Open **File > Model Manager**, select **Q250**, and click **Download selected**.
    The checksum-verified FP16 ONNX bundle is about 5.6 GB.
    [H3 model manifest](https://huggingface.co/AETV/AETV/blob/24f14c11a5917eb2bb72600220bdb81ed72f92da/quadrf-h3-250k.runtime.json)
-2. Select **Q250** in the station window and choose **QuadRF** or **PlutoSDR**
-   under **Receive**. In **RF details**, enter the QuadRF
-   address (usually `quadrf.local:55132`) or the Pluto URI (usually
-   `ip:192.168.2.1`). With two QuadRFs, enter distinct TX and RX addresses.
+2. Select **Q250** in the station window and choose **QuadRF**, **PlutoSDR**,
+   or **RTL-SDR** under **Receive**. In **RF details**, enter the QuadRF
+   address (usually `quadrf.local:55132`), the Pluto URI (usually
+   `ip:192.168.2.1`), or the RTL-SDR serial. With two QuadRFs, enter distinct
+   TX and RX addresses.
 3. Set the same **RF center** on both ends, leave **Auto frequency correction**
    enabled and click **Listen**. The waterfall covers 500 kHz and the receive
    status shows the measured offset after lock.
@@ -59,6 +62,27 @@ run `.\AETV-Benchmark.exe --mode Q250 --device dml --warmup 2 --repeats 12`
 from the extracted folder. Four frames take 250 ms on air. The setup guide
 covers gains, receiver frequency correction, and decoding a saved capture.
 [QuadRF and PlutoSDR guide](docs/quadrf-receive.md#live-receive-and-transmit-in-the-gui)
+
+### Q250 stereo audio
+
+Starting with v0.1.29, **Q250 A/V** carries 48 kHz stereo audio alongside
+the 512×288, 16 fps picture. The KVAE/JSCC audio codec uses 50 kHz of RF
+bandwidth split across both edges of the picture carriers. The complete
+A/V signal fits in the 250 kHz Q250 I/Q channel.
+
+1. In **File > Model Manager**, install **Q250** and **Q250 stereo audio**.
+   The [audio ONNX bundle](https://huggingface.co/AETV/Q250-Audio) is a separate
+   checksum-verified download of about 911 MiB.
+2. Select **Q250 A/V** at both stations. Transmit with PlutoSDR or QuadRF and
+   receive with PlutoSDR, QuadRF, or RTL-SDR.
+3. Media files send their stereo program track. Webcam and screen sources use
+   the selected microphone and send the mono input to both channels. Choose a
+   program-audio output on the receive side. Saved MP4s retain stereo.
+
+In a 36-second Pluto-to-RTL-SDR antenna test on an RTX 4090, the live pipeline
+presented all 576 frames and all 36 seconds of stereo with zero capture
+discontinuities, queue drops, or gaps between audio blocks.
+[Q250 A/V setup](docs/quadrf-receive.md#q250-av) · [Validation notes](https://github.com/plaingca/AETV/pull/45)
 
 ## See it over the channel
 
@@ -101,7 +125,7 @@ or PyTorch. When no release mode has a valid model, the first launch opens
 **Model Manager** and asks which checksum-pinned ONNX bundles to download from
 [AETV/AETV on Hugging Face](https://huggingface.co/AETV/AETV). Download sizes
 vary by mode. Open **File > Model Manager** later to install or verify another
-model. Models are cached in
+model, including the separate **Q250 stereo audio** bundle. Models are cached in
 `%LOCALAPPDATA%\AETV\models` on Windows and `$XDG_CACHE_HOME/aetv/models` (or
 `~/.cache/aetv/models`) on Linux. `AETV_MODEL_DIR` overrides that location.
 Windows may show a SmartScreen prompt until release binaries are code-signed.
