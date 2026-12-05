@@ -1,4 +1,4 @@
-"""DirectML graphs for the published, fixed-shape Q250 FP16 export."""
+"""DirectML graph adaptations for Q250 video and stereo audio."""
 
 from pathlib import Path
 
@@ -11,6 +11,27 @@ from onnx import helper, numpy_helper
 # this export. A custom or newly published graph uses ordinary ONNX inference.
 ENCODER_SHA256 = "ecb948fffabbb13848fd8cf7234ee31d825b5aaba91ee09fe3a1564e7a751903"
 DECODER_SHA256 = "8c1eea696a21579a30dc7a4c2a8bcb636289aea415fc4ead7bd621cfc008c548"
+
+
+def audio_decoder_for_directml(path: Path) -> str | bytes:
+    """Fold 1D ConvTranspose output padding into the explicit end padding."""
+    model = onnx.load(path, load_external_data=False)
+    changed = False
+    for node in model.graph.node:
+        if node.op_type != "ConvTranspose" or node.domain:
+            continue
+        attrs = {attr.name: attr for attr in node.attribute}
+        if "output_padding" not in attrs or "pads" not in attrs or "output_shape" in attrs:
+            continue
+        output_padding, pads = attrs["output_padding"].ints, attrs["pads"].ints
+        if len(output_padding) == 1 and len(pads) == 2 and 0 < output_padding[0] <= pads[1]:
+            # ORT 1.23's DirectML provider rejects output_padding on the
+            # stride-3 and stride-5 layers. Cropping fewer samples from the
+            # right edge preserves the values as well as the output length.
+            pads[1] -= output_padding[0]
+            node.attribute.remove(attrs["output_padding"])
+            changed = True
+    return model.SerializeToString() if changed else str(path)
 
 
 class _Layer:
