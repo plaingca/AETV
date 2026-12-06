@@ -1,4 +1,4 @@
 @echo off
-rem Both the RADE runtime and its LMR60 model are included in this kit.
+rem Open RADE mode. Station downloads the LMR60 model on first use.
 call "%~dp0Start-BBFM.cmd" --mode rade %*
 exit /b %errorlevel%

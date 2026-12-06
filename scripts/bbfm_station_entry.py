@@ -17,6 +17,7 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser()
         parser.add_argument("--verify-package", type=Path, required=True)
         parser.add_argument("--compute", choices=["cpu", "directml"], default="cpu")
+        parser.add_argument("--probe-port", help="Also check a connected DM32 without writing firmware")
         args = parser.parse_args()
         report = {}
         try:
@@ -30,7 +31,12 @@ if __name__ == "__main__":
             from aetv.ffmpeg import ffmpeg_executable
             from aetv.sdr import rtl_executable
 
-            root = Path(sys.executable).resolve().parent
+            from aetv.bbfm_firmware import check_radio, verified_image
+            from aetv.bbfm_models import ensure_model
+            report["dm32_image_bytes"] = len(verified_image())
+            if args.probe_port:
+                radio = check_radio(args.probe_port)
+                report["dm32"] = {"identity": radio.description, "patched": radio.patched}
             if main(["--smoke"]):
                 raise RuntimeError("Station window failed to open")
             rtl = subprocess.run([rtl_executable(), "-h"], capture_output=True, timeout=15)
@@ -40,9 +46,11 @@ if __name__ == "__main__":
                           providers=ort.get_available_providers())
             subprocess.run([ffmpeg_executable(), "-version"], capture_output=True, check=True, timeout=15)
             station = Station()
-            check_bundle(root / "kvae-bbfm-onnx", verify=True)
-            for mode, folder in [("kvae", "kvae-bbfm-onnx"), ("rade", "rade-lmr60")]:
-                settings = StationSettings(str(root / folder), mode=mode, compute=args.compute)
+            for mode in ("kvae", "rade"):
+                folder = ensure_model(mode)
+                if mode == "kvae":
+                    check_bundle(folder, verify=True)
+                settings = StationSettings(str(folder), mode=mode, compute=args.compute)
                 report[mode] = station.test(settings)
                 if mode == "rade":
                     chunks = station._mode(settings, True).transmit([np.zeros(9600, np.float32)])

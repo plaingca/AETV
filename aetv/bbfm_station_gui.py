@@ -10,9 +10,10 @@ from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from . import bbfm_models
 from .bbfm_station import KeyerMediaError, ReceiveMonitor, Station, StationSettings
 from .gui.waterfall import Waterfall
 
@@ -120,8 +121,24 @@ class Job(QThread):
                 self.failed.emit(str(exc))
 
 
+class SetupJob(QThread):
+    status = Signal(str)
+
+    def __init__(self, parent, action, operation):
+        super().__init__(parent)
+        self.action, self.operation = action, operation
+        self.cancel = Event()
+        self.result = self.error = None
+
+    def run(self):
+        try:
+            self.result = self.operation(self.status.emit, self.cancel.is_set)
+        except Exception as exc:
+            self.error = str(exc)
+
+
 class Window(QMainWindow):
-    def __init__(self, *, overrides=None):
+    def __init__(self, *, overrides=None, auto_models=True):
         super().__init__()
         self.setWindowTitle("AETV BBFM Station")
         self.resize(760, 740)
@@ -129,6 +146,8 @@ class Window(QMainWindow):
         self.station = Station()
         self.config = QSettings("AETV", "BBFM Station")
         self.jobs = {}
+        self.setup_job = self.checked_radio = None
+        self.auto_models = auto_models
         self.rx_status = ""
         self.space_held = False
         self._keyboard_ptt = False
@@ -237,10 +256,18 @@ class Window(QMainWindow):
         self.test = QPushButton("Test inference")
         self.test.clicked.connect(lambda: self._start("test"))
         models.addRow("", self.test)
-        self.download = QLabel(
-            '<a style="color:#86dfcd" href="https://github.com/plaingca/RadioFoundry/releases/tag/bbfm-station-preview">Model bundles and firmware</a>')
-        self.download.setOpenExternalLinks(True)
+        self.download = QPushButton("Get model from Hugging Face")
+        self.download.clicked.connect(self._download_models)
         models.addRow("", self.download)
+
+        radio = _panel(setup_layout)
+        self.check_fw = QPushButton("Check connected DM32")
+        self.install_fw = QPushButton("Install BBFM firmware…")
+        self.check_fw.clicked.connect(self._check_radio)
+        self.install_fw.clicked.connect(self._install_firmware)
+        radio.addRow("RadioFoundry", _row(self.check_fw, self.install_fw))
+        self.fw_status = QLabel("Select the DM32 cable on the Station tab.", wordWrap=True)
+        radio.addRow("", self.fw_status)
 
         devices = _panel(setup_layout)
         self.mic = QComboBox()
@@ -278,7 +305,7 @@ class Window(QMainWindow):
         page.addWidget(self.error)
         self.model_mode = None
         self._port_override, self._mic_device, self._speaker_device = "", None, None
-        self.port.currentTextChanged.connect(self._controls)
+        self.port.currentTextChanged.connect(self._port_changed)
         self._restore(overrides or {})
         self._devices(initial=True)
         self._mode_changed()
@@ -344,12 +371,82 @@ class Window(QMainWindow):
         self.model_mode = self.mode.currentData()
         frozen = getattr(sys, "frozen", False)
         root = Path(sys.executable).resolve().parent if frozen else Path.cwd()
-        folder = root / ("kvae-bbfm-onnx" if self.model_mode == "kvae" else "rade-lmr60")
+        folder = root / bbfm_models.folder_name(self.model_mode)
         saved = self.config.value(f"models/{self.model_mode}", "")
         if folder.is_dir() and (not saved or (frozen and not Path(saved).is_dir())):
             saved = str(folder)
         self.model_dir.setText(saved)
         self._controls()
+        if self.auto_models:
+            QTimer.singleShot(0, self._maybe_models)
+
+    def _maybe_models(self):
+        selected = self.model_dir.text().strip()
+        if not self.closing and (not selected or not Path(selected).is_dir()
+                                 or Path(selected) == bbfm_models.cache_path(self.model_mode)):
+            self._download_models()
+
+    def _download_models(self):
+        mode = self.model_mode
+        self._setup_task("models", lambda notify, stop: bbfm_models.ensure_model(mode, notify, stop))
+
+    def _port_changed(self):
+        self.checked_radio = None
+        self.fw_status.setText("Check the radio on the selected cable.")
+        self._controls()
+
+    def _check_radio(self):
+        from .bbfm_firmware import check_radio
+        port = self.port.currentText().strip()
+        self.checked_radio = None
+        self.fw_status.setText(f"Checking RadioFoundry on {port}…")
+        self._setup_task("probe", lambda notify, stop: check_radio(port))
+
+    def _install_firmware(self):
+        from .bbfm_firmware import BUILD, install
+        radio = self.checked_radio
+        if not radio or radio.patched or self.jobs or self.setup_job:
+            return
+        question = (f"{radio.description}\n\nInstall BBFM build {BUILD} and preserve the installed voice codec? "
+                    "Keep the radio powered and its cable connected until verification finishes.")
+        if QMessageBox.question(self, "Install DM32 firmware", question, defaultButton=QMessageBox.StandardButton.No
+                                ) == QMessageBox.StandardButton.Yes:
+            self.checked_radio = None
+            self._setup_task("flash", lambda notify, stop: install(radio, notify))
+
+    def _setup_task(self, action, operation):
+        if self.jobs or self.setup_job or self.closing:
+            return
+        self.error.hide()
+        self.status.setText({"probe": "Checking radio…", "flash": "Updating firmware…", "models": "Checking models…"}[action])
+        self.setup_job = job = SetupJob(self, action, operation)
+        job.status.connect(self.status.setText)
+        job.finished.connect(self._setup_finished)
+        self._controls()
+        job.start()
+
+    @Slot()
+    def _setup_finished(self):
+        job = self.setup_job
+        job.wait()
+        self.setup_job = None
+        if job.error:
+            self._failed(job.error)
+            if job.action != "models":
+                self.fw_status.setText(job.error)
+        elif job.action == "models":
+            self.model_dir.setText(str(job.result))
+            self.status.setText(f"{self.model_mode.upper()} model ready")
+        else:
+            self.checked_radio = radio = job.result
+            message = ("Firmware installed and verified" if job.action == "flash" else
+                       "BBFM patch already installed" if radio.patched else "Compatible with the BBFM update")
+            self.fw_status.setText(f"{message}\n{radio.description}")
+            self.status.setText(message)
+        job.deleteLater()
+        self._controls()
+        if self.closing:
+            self.close()
 
     def _choose_models(self):
         folder = QFileDialog.getExistingDirectory(self, "Select BBFM model folder", self.model_dir.text())
@@ -445,7 +542,7 @@ class Window(QMainWindow):
     def _controls(self):
         if not hasattr(self, "_port_override"):
             return
-        busy = bool(self.jobs)
+        busy = bool(self.jobs or self.setup_job)
         tx = self.jobs.get("talk")
         finishing = tx is not None and tx.release.is_set()
         stopping = any(j.stop.is_set() for j in self.jobs.values())
@@ -453,7 +550,7 @@ class Window(QMainWindow):
         self.waterfall_label.setText("FM baseband waterfall · 0–4 kHz" if self.rx_source.currentData() == "dm32"
                                      else "RF waterfall · 96 kHz span")
         self.listen.setEnabled(not busy)
-        self.talk.setEnabled(self.file_over is None and have_tx and not self.closing and "test" not in self.jobs and not finishing
+        self.talk.setEnabled(not self.setup_job and self.file_over is None and have_tx and not self.closing and "test" not in self.jobs and not finishing
                              and (not stopping or self.next_action == "talk"))
         can_select_file = not self.closing and not self.talking and tx is None and self.file_over is None and not stopping
         self.choose_file.setEnabled(can_select_file)
@@ -462,7 +559,8 @@ class Window(QMainWindow):
             self.send_file.setEnabled(not self.closing and (self.next_action == "talk" or (tx is not None and not tx.stop.is_set())))
         else:
             self.send_file.setEnabled(can_select_file and self.keyer_path is not None and self.talk.isEnabled())
-        self.stop.setEnabled(busy and (not stopping or self.next_action is not None))
+        self.stop.setEnabled(bool(self.jobs) and (not stopping or self.next_action is not None)
+                             or bool(self.setup_job and self.setup_job.action == "models"))
         if not have_tx:
             guide = "Connect and select a DM32 programming cable to transmit."
         elif self._independent():
@@ -471,12 +569,13 @@ class Window(QMainWindow):
             guide = "Half duplex · Release PTT to return to listening."
         self.guide.setText(guide)
         for control in (self.mode, self.rx_source, self.tx_source, self.frequency, self.tx_frequency,
-                        self.model_dir, self.choose, self.test, self.mic, self.speaker, self.callsign,
+                        self.model_dir, self.choose, self.test, self.download, self.mic, self.speaker, self.callsign,
                         self.radio_gain, self.tx_peak, self.latch):
             control.setEnabled(not busy)
-        dm32 = "dm32" in (self.rx_source.currentData(), self.tx_source.currentData())
-        self.port.setEnabled(not busy and dm32)
-        self.refresh.setEnabled(not busy and dm32)
+        self.port.setEnabled(not busy)
+        self.refresh.setEnabled(not busy)
+        self.check_fw.setEnabled(not busy and bool(self.port.currentText().strip()))
+        self.install_fw.setEnabled(not busy and bool(self.checked_radio and not self.checked_radio.patched))
         self.compute.setEnabled(not busy and self.model_mode == "kvae")
         for control in (self.rtl_serial, self.rtl_gain, self.rtl_ppm):
             control.setEnabled(not busy and self.rx_source.currentData() == "rtl")
@@ -496,6 +595,8 @@ class Window(QMainWindow):
         self.talk.setToolTip("Hold Space to talk. Release to finish the over.")
 
     def _start(self, action, *, keep_error=False):
+        if self.setup_job:
+            return
         if self.jobs and not (action == "talk" and set(self.jobs) == {"listen"} and self._independent()):
             return
         if not keep_error:
@@ -597,6 +698,10 @@ class Window(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _stop(self):
+        if self.setup_job:
+            if self.setup_job.action == "models":
+                self.setup_job.cancel.set()
+            return
         self.return_to_rx = self.talking = False
         self.next_action = None
         if "talk" not in self.jobs:
@@ -677,6 +782,14 @@ class Window(QMainWindow):
 
 
     def closeEvent(self, event: QCloseEvent):
+        if self.setup_job:
+            if self.setup_job.action == "flash":
+                self.status.setText("Keep the station open until firmware verification finishes.")
+            else:
+                self.closing = True
+                self.setup_job.cancel.set()
+            event.ignore()
+            return
         self._save()
         if self.job:
             self.closing = True
@@ -699,7 +812,7 @@ def main(argv=None):
     overrides = {key: value for key, value in vars(args).items() if value and key != "smoke"}
     if args.smoke:
         QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-    window = Window(overrides=overrides)
+    window = Window(overrides=overrides, auto_models=not args.smoke)
     window.show()
     if args.smoke:
         app.processEvents()

@@ -6,12 +6,17 @@ The receiver runs on the computer and plays speech on its selected output device
 
 ## Set up the radio
 
-For cable RX or TX, install the [BBFM RadioFoundry preview](https://github.com/plaingca/RadioFoundry/releases/tag/bbfm-station-preview).
-Follow the [codec-preserving DM32 install steps](https://github.com/plaingca/RadioFoundry/blob/codex/dm32-bbfm/BBFM-DM32.md).
-Updating from RadioFoundry uses the RAM stub and verifies the installed AMBE
-codec before and after. A first install from factory firmware uses the supported
-manufacturer image and RadioFoundry's normal codec merge. The station app
-connects to a running radio and contains no firmware writer.
+Power the DM32 on normally and select its programming cable on the Station tab.
+In **Setup**, click **Check connected DM32**. The station reads the RadioFoundry
+build, hardware revision, chip identity, update capability and installed voice codec.
+If both BBFM features are present, it shows **BBFM patch already installed**.
+For an eligible classic DM-32UV (setup A, BK4819), click **Install BBFM firmware…**
+and confirm the port and build. Keep the cable connected and the radio powered
+through the restart. The updater rechecks the same handset, writes and verifies
+the bundled application through RadioFoundry, then checks the new build and
+the original AMBE codec. An unknown board, factory firmware or missing codec
+stops the update. For a first RadioFoundry installation, follow the
+[DM32 migration guide](https://github.com/plaingca/RadioFoundry/blob/codex/dm32-bbfm/docs/user/19-moving-from-stock-dm32.md).
 
 Select a 25 kHz wide analog FM simplex channel. Set the lowest power level for
 station TX. For RTL-SDR receive alone, the DM32 setup is optional.
@@ -22,13 +27,13 @@ Download the operator kit for your platform from the BBFM Station preview releas
 
 - **Windows x64**. Use **Extract All**, then open **BBFM-Station.exe** or
   **Start-BBFM.cmd**. Keep the extracted folder together. Python, DirectML,
-  FFmpeg, both speech models and the RADE CPU runtime are included. The older
+  FFmpeg, the DM32 updater and the RADE CPU runtime are included. The older
   **Install-BBFM.cmd** shortcut opens the app, and **Install-RADE.cmd** opens
   it in RADE mode. Install WinUSB on the RTL-SDR interface
   following AETV's [Windows driver instructions](sdr-portable-setup.md). The DM32's
   programming cable uses its normal serial driver and appears as a COM port.
 - **Linux x64** requires Python 3.10 or newer, its venv module, and PortAudio.
-  Extract the Linux kit, then extract `kvae-bbfm-onnx.zip` inside its folder.
+  Extract the Linux kit.
   On Debian or Ubuntu install `python3-venv libportaudio2 libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0`.
   For RTL-SDR receive add `rtl-sdr`. Open a terminal in the kit folder and
   run `bash install-bbfm.sh --cuda` for NVIDIA CUDA, or
@@ -36,11 +41,16 @@ Download the operator kit for your platform from the BBFM Station preview releas
   Give your user access to the serial port through the distribution's serial
   access group. If the CH340 device appears in USB listings and has no
   `/dev/ttyUSB*` port, check the kernel log for an existing USB driver claim.
-- **Optional RADE mode on Linux** uses `rade-lmr60-linux-x64.zip` from the same
-  release. Extract it and run `bash install-rade.sh` once. Select **RADE BBFM · LMR60** on the Station
-  tab, then select its extracted model folder in Setup.
+- **Optional RADE mode on Linux** requires `bash install-rade.sh` once for the CPU runtime.
+  Select **RADE BBFM · LMR60** on the Station tab to download its platform-specific model.
 
-In **Setup**, verify the detected model folder or browse to it, then press **Test inference**.
+On first launch or mode change, the station downloads the selected model from
+[AETV on Hugging Face](https://huggingface.co/AETV/BBFM-Station) and verifies its
+SHA-256 before installing it. KVAE needs a 642 MB download and RADE about 15 MB.
+Subsequent launches use the per-user AETV model cache offline. An existing model
+folder selected in **Setup** takes precedence. **Get model from Hugging Face**
+selects the managed copy and retries a failed download. Press **Test inference**
+to check the selected model.
 The app displays the active backend. KVAE includes the encoder, decoder, and
 noise-aware refiner in ONNX form. Automatic selection prefers DirectML on
 Windows and CUDA when available. If GPU initialization fails, select **CPU**

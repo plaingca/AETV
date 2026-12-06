@@ -34,6 +34,11 @@ def main():
         "--exclude-module", "tkinter", "--exclude-module", "imageio_ffmpeg",
         "--exclude-module", "aetv.bbfm_audio", "--exclude-module", "aetv.bbfm_refine",
         "--add-data", f"{ROOT / 'aetv/bbfm_latents.npz'};aetv",
+        "--add-data", f"{ROOT / 'aetv/_radiofoundry/registry.json'};aetv/_radiofoundry",
+        "--add-data", f"{ROOT / 'aetv/_radiofoundry/rfoundry-dm32-v26.12b1.json'};aetv/_radiofoundry",
+        "--add-data", f"{ROOT / 'aetv/_radiofoundry/rfoundry-dm32-v26.12b1.bin'};aetv/_radiofoundry",
+        "--add-data", f"{ROOT / 'aetv/_radiofoundry/LICENSE.txt'};aetv/_radiofoundry",
+        "--add-data", f"{ROOT / 'aetv/_radiofoundry/AUTHORS.txt'};aetv/_radiofoundry",
         *native, str(ROOT / "scripts/bbfm_station_entry.py"),
     ], check=True)
     app = build / "dist/BBFM-Station"
