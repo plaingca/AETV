@@ -68,13 +68,24 @@ zero-Hz center. This is the public `dr-bbfm` reference modem geometry, distinct
 from the 4,800-symbol/s radio demonstration described in the RADE paper.
 The radio accepts 8 kHz PCM for either mode.
 
-For KVAE through the programming cable, **Setup → DM32 RX equalizer → Use
-pilot-based MMSE for KVAE** enables an experimental correction for the DM32's
-receive audio response. A first-order compensation helps acquire the signal.
+On a supported BK4819-equipped DM32, the station automatically enables the
+upstream RX audio filter bypass for both BBFM modes. This requires the classic
+DM32 hardware variant, idle 25 kHz wide analog FM, and RadioFoundry built with
+`FM_SAMPLE_STREAM` and `FM_RX_FILTER_BYPASS`. The station status shows
+**BK4819 filter bypass active** after readback. The receive session restores the
+filters before a station over and reapplies the bypass when listening resumes.
+If the radio is retuned or changes modes during the session, the station
+reacquires when idle wide FM is available again.
+[RadioFoundry firmware dependency](https://github.com/plaingca/RadioFoundry/pull/1)
+
+With legacy firmware or hardware, the status shows **Legacy RX**. For KVAE on
+that route, **Setup → DM32 RX equalizer → Use pilot-based MMSE for KVAE**
+enables an experimental correction for the DM32's receive audio response.
+A first-order compensation helps acquire the signal.
 The receiver then estimates the remaining distortion from each frame's sync
 word and uses the separate pilot symbols to decide whether to apply the MMSE
 correction. This uses the existing waveform and transmitter. The setting is
-off by default and applies only to KVAE cable reception.
+off by default and is skipped while the BK4819 bypass is active.
 
 On two saved DM32 recordings of the same RF test fixture, this option
 recovered all 120 frames and 4.8 seconds of speech in each recording. The

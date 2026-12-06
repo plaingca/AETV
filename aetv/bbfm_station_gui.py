@@ -89,6 +89,7 @@ class Job(QThread):
         self.station, self.action, self.settings = station, action, settings
         self.stop = Event()
         self.release = Event()
+        self.rx_failed = False
 
     def run(self):
         try:
@@ -105,7 +106,8 @@ class Job(QThread):
                 if not self.stop.is_set():
                     self.status.emit(f"Models ready · {PROVIDER_NAMES.get(provider, provider)}")
         except Exception as exc:
-            if not self.stop.is_set():
+            self.rx_failed = self.action == "listen" and self.settings.rx_source == "dm32"
+            if self.rx_failed or not self.stop.is_set():
                 self.failed.emit(str(exc))
 
 
@@ -430,6 +432,7 @@ class Window(QMainWindow):
         action = self.job.action
         stopped = self.job.stop.is_set()
         self.job.wait()
+        rx_failed = self.job.rx_failed
         self.job.deleteLater()
         self.job = None
         if self.closing:
@@ -439,12 +442,15 @@ class Window(QMainWindow):
             self.talking = False
             if self.return_to_rx:
                 self.next_action = "listen"
+        if rx_failed:
+            self.talking = self.return_to_rx = False
+            self.next_action = None
         self.return_to_rx = False if action == "talk" else self.return_to_rx
         following = self.next_action
         self.next_action = None
         if following:
             self._start(following)
-        elif stopped:
+        elif stopped and not rx_failed:
             self.status.setText({"listen": "Listening stopped", "talk": "Transmission stopped",
                                  "test": "Inference test stopped"}[action])
         elif action == "listen" and not self.error.isVisible():

@@ -1,6 +1,6 @@
 """Half-duplex station sessions and RTL-SDR discriminator for BBFM."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -18,7 +18,8 @@ from .audio_io import AudioPlaybackStream, _play_chunk_stream_direct
 from .bbfm_cli import decode_stream, encode_stream
 from .bbfm_inference import OnnxKVAE
 from .bbfm_pilot_mmse import PilotMMSE, compensate_dm32_deemphasis
-from .bbfm_serial import OPEN_RX, OPEN_TIMED, Cable, StatusError, buffered_tx
+from .bbfm_serial import (IDLE, OPEN_RX, OPEN_RX_BYPASS, OPEN_TIMED, READ, REFUSED,
+                          Cable, StatusError, buffered_tx)
 from .qrl import keying_envelope
 from .sdr import rtl_iq_to_complex, start_rtl_iq
 from .sdr_dsp import IQDecimator, _oscillator
@@ -35,6 +36,7 @@ SETUP_ERRORS = {
 }
 SESSION_REFUSED = {
     OPEN_RX: "The DM32 refused RX. Select an idle wide FM channel.",
+    OPEN_RX_BYPASS: "The DM32 refused RX filter bypass. Select an idle wide FM channel.",
     OPEN_TIMED: "The DM32 refused TX. Check wide FM simplex, the exact frequency, and lowest power.",
 }
 
@@ -103,13 +105,42 @@ def open_cable(name):
             raise OSError(detail or str(exc)) from exc
 
 
-def _dm32_pcm(settings, stopped, notify):
+def _dm32_pcm(settings, stopped, notify, *, set_bypass=lambda _: None):
     with open_cable(settings.port) as cable:
         if not cable.flat_rx_supported():
             raise OSError("This firmware does not advertise discriminator RX. Install the station's RadioFoundry build.")
-        with cable.session(gain=settings.radio_gain, wait=3):
-            notify("Listening on DM32 discriminator")
-            yield from cable.receive(float("inf"), stopped=stopped)
+        bypass = cable.rx_bypass_supported()
+        if stopped():
+            return
+        if not bypass:
+            with cable.session(gain=settings.radio_gain, wait=3):
+                set_bypass(False)
+                notify("Listening on DM32 discriminator · Legacy RX")
+                yield from cable.receive(float("inf"), stopped=stopped)
+            return
+
+        reopening = False
+        while not stopped():
+            try:
+                with cable.rx_bypass_session(gain=settings.radio_gain):
+                    set_bypass(True)
+                    notify("Listening on DM32 discriminator · BK4819 filter bypass active")
+                    try:
+                        yield from cable.receive(float("inf"), stopped=stopped)
+                    except StatusError as exc:
+                        # A radio-side retune or mode change closes the session.
+                        if (exc.operation != READ or exc.status != REFUSED
+                                or cable.status()[0] != IDLE):
+                            raise
+            except StatusError as exc:
+                if not (reopening and exc.operation == OPEN_RX_BYPASS and exc.status == REFUSED):
+                    raise
+                time.sleep(.15)
+                continue
+            if not stopped():
+                reopening = True
+                notify("DM32 RX interrupted · Waiting for idle wide FM to reacquire")
+                yield None
 
 
 def _rtl_pcm(settings, stopped, notify):
@@ -191,7 +222,7 @@ def _rtl_stream(settings, stopped, notify, *, synchronous):
 
 
 @contextmanager
-def queued_pcm(source, stopped, notify, *, blocks=8):
+def queued_pcm(source, stopped, notify, *, blocks=8, check_cleanup=False):
     """Keep cable reads and IQ ingestion independent of model inference."""
     queue = Queue(maxsize=blocks)
     finished, local_stop = Event(), Event()
@@ -202,20 +233,21 @@ def queued_pcm(source, stopped, notify, *, blocks=8):
 
     def produce():
         try:
-            for chunk in source(cancelled):
-                if cancelled():
-                    break
-                try:
-                    queue.put_nowait(chunk)
-                except Full:
-                    while True:
-                        try:
-                            queue.get_nowait()
-                        except Empty:
-                            break
-                    queue.put_nowait(None)
-                    queue.put_nowait(chunk)
-                    notify("RX processing fell behind. Reacquiring.")
+            with closing(source(cancelled)) as chunks:
+                for chunk in chunks:
+                    if cancelled():
+                        break
+                    try:
+                        queue.put_nowait(chunk)
+                    except Full:
+                        while True:
+                            try:
+                                queue.get_nowait()
+                            except Empty:
+                                break
+                        queue.put_nowait(None)
+                        queue.put_nowait(chunk)
+                        notify("RX processing fell behind. Reacquiring.")
         except Exception as exc:
             failure.append(exc)
         finally:
@@ -238,6 +270,10 @@ def queued_pcm(source, stopped, notify, *, blocks=8):
     finally:
         local_stop.set()
         thread.join()
+    # Preserve cable teardown errors even when a PTT request stopped the
+    # consumer before the producer finished restoring the receive route.
+    if check_cleanup and failure:
+        raise failure[0]
 
 
 def _microphone(settings, stopped, max_seconds):
@@ -282,12 +318,12 @@ class Station:
         mode = self._mode(settings, False)
         return mode.provider
 
-    def _receive(self, settings, mode, chunks, report):
+    def _receive(self, settings, mode, chunks, report, *, bypass=False):
         if settings.mode == "rade":
             yield from mode.receive(chunks, report)
         else:
             mode.reset()
-            mmse = settings.rx_source == "dm32" and settings.dm32_pilot_mmse
+            mmse = settings.rx_source == "dm32" and settings.dm32_pilot_mmse and not bypass
             if mmse:
                 chunks = compensate_dm32_deemphasis(chunks)
             receiver = bbfm.PassbandReceiver(protection=bbfm.SPECTRAL_TIGHT_PROTECTION,
@@ -311,22 +347,42 @@ class Station:
         if pcm is not None:
             yield from self._receive(settings, mode, pcm, report)
             return
-        source = _dm32_pcm if settings.rx_source == "dm32" else _rtl_pcm
+        dm32 = settings.rx_source == "dm32"
         if settings.rx_source == "rtl" and settings.frequency_hz < 24_000_000:
             raise ValueError("Enter a valid receive frequency in MHz.")
+        bypass = False
+
+        def set_bypass(active):
+            nonlocal bypass
+            bypass = active
+
+        def source(done):
+            if dm32:
+                return _dm32_pcm(settings, done, notify, set_bypass=set_bypass)
+            return _rtl_pcm(settings, done, notify)
+
         # A speaker may block for several device periods. Leave cable reads
         # and decode paced by the radio and keep playback on its own clock.
         out = AudioPlaybackStream(VOICE_RATE, settings.speaker, startup_buffer_s=.2,
                                   player=_play_chunk_stream_direct)
         try:
-            with queued_pcm(lambda done: source(settings, done, notify), stopped, notify,
-                            blocks=8 if settings.rx_source == "dm32" else 24) as chunks:
+            with queued_pcm(source, stopped, notify, blocks=8 if dm32 else 24,
+                            check_cleanup=dm32) as chunks:
+                if dm32:
+                    # The producer sets the confirmed route before queuing
+                    # PCM, so decoder setup can use it after the first read.
+                    try:
+                        first = next(chunks)
+                    except StopIteration:
+                        return
+                    chunks = chain((first,), chunks)
+
                 def checked():
                     for chunk in chunks:
                         out.check()
                         yield chunk
 
-                for audio in self._receive(settings, mode, checked(), report):
+                for audio in self._receive(settings, mode, checked(), report, bypass=bypass):
                     if stopped():
                         break
                     if not out.write(audio):

@@ -2,6 +2,7 @@
 
 import binascii
 from contextlib import contextmanager
+from dataclasses import dataclass
 from itertools import chain, pairwise
 import math
 from queue import Full, Queue
@@ -16,7 +17,12 @@ CAPACITY = 2048
 INFO, OPEN_RX, OPEN_TX, STATUS, READ, WRITE, STOP, CHECK_WRITE, CHECK_READ, OPEN_SCALED, SCALED_INFO = range(11)
 TX_RAM_INFO, OPEN_TIMED, FINISH_WRITE = 11, 12, 13
 RX_FLAT_INFO = 14
+OPEN_RX_BYPASS, RX_BYPASS_INFO = 15, 16
 IDLE, RX, WAIT_PTT, TX = range(4)
+BAD_ARG, UNAVAILABLE, REFUSED = 2, 4, 7
+BYPASS_AVAILABLE, BYPASS_ACTIVE, BYPASS_RESTORED = 1, 2, 4
+RX_FILTERS, VOICE_FILTER = 0x0700, 0x40
+_BYPASS_REPORT = struct.Struct("<BHHHIII")
 TIMED_TX_MAX_MS = 40_000
 
 
@@ -89,6 +95,25 @@ class StatusError(OSError):
         self.operation = operation
 
 
+@dataclass(frozen=True)
+class RxBypassReport:
+    flags: int
+    rf_saved: int
+    rf_active: int
+    rf_restored: int
+    modem_saved: int
+    modem_active: int
+    modem_restored: int
+
+    @property
+    def active(self):
+        return bool(self.flags & BYPASS_ACTIVE)
+
+    @property
+    def restored(self):
+        return bool(self.flags & BYPASS_RESTORED)
+
+
 class Cable:
     def __init__(self, port):
         self.port = port
@@ -151,11 +176,88 @@ class Cable:
         if answer[0] == 3 and op in (WRITE, FINISH_WRITE):
             return None
         if answer[0]:
+            if op in (OPEN_RX_BYPASS, RX_BYPASS_INFO) and len(answer) != 1:
+                raise OSError("Invalid DM32 RX filter bypass error reply")
             raise StatusError(op, answer[0])
         return answer[1:]
 
     def status(self):
         return struct.unpack("<BHH", self.request(STATUS))
+
+    def _rx_bypass_report(self):
+        reply = self.request(RX_BYPASS_INFO)
+        if len(reply) != _BYPASS_REPORT.size:
+            raise OSError("Invalid DM32 RX filter bypass report length")
+        report = RxBypassReport(*_BYPASS_REPORT.unpack(reply))
+        if report.flags not in (0, BYPASS_AVAILABLE, BYPASS_AVAILABLE | BYPASS_ACTIVE,
+                                BYPASS_AVAILABLE | BYPASS_RESTORED):
+            raise OSError("Invalid DM32 RX filter bypass report flags")
+        if report.active and (report.rf_active != (report.rf_saved | RX_FILTERS)
+                              or report.modem_active & VOICE_FILTER):
+            raise OSError("DM32 RX filter bypass failed readback")
+        if report.restored and ((report.rf_saved ^ report.rf_restored) & RX_FILTERS
+                                or (report.modem_saved ^ report.modem_restored) & VOICE_FILTER):
+            raise OSError("DM32 RX filter restoration failed readback")
+        return report
+
+    def rx_bypass_supported(self):
+        # The FM25 command is present. Older firmware returns BAD_ARG for
+        # the unknown subcommand, or UNAVAILABLE when the handler is absent.
+        try:
+            report = self._rx_bypass_report()
+        except StatusError as exc:
+            if exc.status in (BAD_ARG, UNAVAILABLE):
+                return False
+            raise
+        if report.active:
+            raise OSError("DM32 RX filter bypass is already in use")
+        return bool(report.flags & BYPASS_AVAILABLE)
+
+    def _stop_rx_bypass(self, active):
+        if self.request(STOP):
+            raise OSError("Invalid DM32 RX stop acknowledgement")
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            if self.status()[0] == IDLE:
+                report = self._rx_bypass_report()
+                if not report.active:
+                    if not report.flags & BYPASS_AVAILABLE or (active is not None and (
+                            not report.restored or report.rf_saved != active.rf_saved
+                            or report.modem_saved != active.modem_saved)):
+                        raise OSError("DM32 RX filter restoration could not be confirmed")
+                    return
+            time.sleep(.025)
+        raise OSError("Timed out waiting for DM32 RX filter restoration")
+
+    @contextmanager
+    def rx_bypass_session(self, *, gain):
+        if not 1 <= gain <= 32:
+            raise ValueError("gain must be 1–32")
+        active = None
+        try:
+            if self.request(OPEN_RX_BYPASS, bytes([gain])):
+                raise OSError("Invalid DM32 RX filter bypass acknowledgement")
+        except StatusError:
+            # A CRC-verified refusal did not open a session.
+            raise
+        except OSError:
+            # A lost acknowledgement can leave the request armed.
+            self._stop_rx_bypass(active)
+            raise
+        try:
+            until = time.monotonic() + 3
+            while time.monotonic() < until:
+                if self.status()[0] == RX:
+                    break
+                time.sleep(.025)
+            else:
+                raise TimeoutError("DM32 RX filter bypass did not start. Select idle wide FM.")
+            active = self._rx_bypass_report()
+            if not active.active:
+                raise OSError("DM32 RX filter bypass is not active")
+            yield
+        finally:
+            self._stop_rx_bypass(active)
 
     @contextmanager
     def session(self, *, tx_peak=None, gain=1, wait=30, armed=None,
