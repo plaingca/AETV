@@ -23,7 +23,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
-      RADE_REF: a8f934f6e1e5dfd35f15da59eed381a4dd987b97
     defaults:
       run:
         shell: bash
@@ -48,18 +47,9 @@ jobs:
             python -m pip install 'onnxruntime>=1.20,<1.24'
           fi
           python -m aetv.bbfm_station_gui --smoke
-          python -m pytest -q tests/test_bbfm.py tests/test_bbfm_station.py tests/test_bbfm_station_gui.py tests/test_bbfm_pilot_mmse.py
-      - name: Fetch the RADE model and build the native speech library
-        run: |
-          git init station-dist/rade
-          git -C station-dist/rade fetch --depth=1 https://github.com/drowe67/radae.git "$RADE_REF"
-          git -C station-dist/rade checkout --detach FETCH_HEAD
-          cmake -S support/rade -B station-dist/native -DCMAKE_BUILD_TYPE=Release
-          cmake --build station-dist/native --config Release --parallel 4
-          cmake --install station-dist/native --config Release --prefix "$PWD/station-dist/rade-native"
-      - name: Package the station kits and RADE bundles
-        env:
-          GH_TOKEN: ${{ github.token }}
+          python -m pytest -q tests/test_bbfm.py tests/test_bbfm_station.py tests/test_bbfm_station_gui.py tests/test_bbfm_pilot_mmse.py tests/test_bbfm_setup.py
+          (cd "$RUNNER_TEMP" && python -c 'from aetv.bbfm_firmware import verified_image; verified_image()')
+      - name: Package the station kits
         run: |
           wheel=(station-dist/wheels/aetv-*.whl)
           extra=()
@@ -68,13 +58,11 @@ jobs:
             python -m pip install 'torch==2.15.0' --index-url https://download.pytorch.org/whl/cpu
             python scripts/fetch_sdr_windows.py --station --output station-dist/sdr
             python scripts/freeze_bbfm_windows.py --sdr station-dist/sdr --build station-dist/frozen
-            gh release download bbfm-station-preview -R plaingca/RadioFoundry -p kvae-bbfm-onnx.zip -D station-dist
-            extra=(--rtl station-dist/sdr --frozen station-dist/frozen/dist/BBFM-Station --kvae station-dist/kvae-bbfm-onnx.zip)
+            extra=(--rtl station-dist/sdr --frozen station-dist/frozen/dist/BBFM-Station)
           fi
           python scripts/package_bbfm_station.py --platform "${{ matrix.platform }}" \
-            --wheel "${wheel[0]}" --output station-dist/kits --rade-source station-dist/rade \
-            --rade-native station-dist/rade-native "${extra[@]}"
-      - name: Launch the extracted Windows kit and test both codecs offline
+            --wheel "${wheel[0]}" --output station-dist/kits "${extra[@]}"
+      - name: Launch the extracted Windows kit, download models and test both codecs
         if: runner.os == 'Windows'
         shell: pwsh
         run: |

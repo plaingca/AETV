@@ -35,6 +35,35 @@ def click(button):
     QTest.mouseClick(button, Qt.MouseButton.LeftButton)
 
 
+def test_radio_check_gates_flash_by_current_port(station_window, monkeypatch):
+    from aetv import bbfm_firmware as fw
+    window = station_window
+    radio = fw.Identity("test-cable", "11" * 12, "7d7dc694", "dm32-048", False)
+    monkeypatch.setattr(fw, "check_radio", lambda port: radio)
+    window.tabs.setCurrentIndex(1)
+    assert not window.install_fw.isEnabled()
+    click(window.check_fw)
+    wait_for(lambda: window.setup_job is None)
+    assert window.install_fw.isEnabled() and radio.description in window.fw_status.text()
+    window.port.setEditText("different-port")
+    assert not window.install_fw.isEnabled()
+
+
+def test_auto_model_download_keeps_radio_idle(station_window, monkeypatch, tmp_path):
+    window = station_window
+    finish = Event()
+    def ensure(mode, notify, stop):
+        finish.wait(3)
+        return tmp_path
+    monkeypatch.setattr(gui.bbfm_models, "ensure_model", ensure)
+    window.model_dir.clear()
+    window._maybe_models()
+    assert window.setup_job and not window.talk.isEnabled() and not window.check_fw.isEnabled()
+    finish.set()
+    wait_for(lambda: window.setup_job is None)
+    assert window.model_dir.text() == str(tmp_path) and not window.jobs
+
+
 @pytest.mark.parametrize("rx,cancel", [("dm32", False), ("dm32", True), ("rtl", False), ("rtl", True)])
 def test_file_keyer_uses_selected_tx_and_returns_to_rx(station_window, monkeypatch, tmp_path, rx, cancel):
     window = station_window
