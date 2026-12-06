@@ -152,6 +152,13 @@ def test_rejects_out_of_range_frequency_without_starting_worker(station_window):
     assert "Enter the channel frequency in MHz" in window.error.text()
 
 
+def test_dm32_listen_uses_selected_frequency(station_window):
+    assert station_window._settings("listen").frequency_hz == 432_750_000
+    station_window.frequency.clear()
+    with pytest.raises(ValueError, match="frequency"):
+        station_window._settings("listen")
+
+
 
 def test_rtl_only_station_disables_transmit_without_a_cable(station_window):
     window = station_window

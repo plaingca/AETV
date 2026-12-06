@@ -171,7 +171,7 @@ class Window(QMainWindow):
             buttons.addWidget(button)
         operating_layout.addLayout(buttons)
         self.guide = QLabel(
-            "For TX, select the same wide FM simplex channel and lowest power on the DM32.",
+            "The station tunes the DM32. Select wide FM simplex and the lowest power for TX.",
             objectName="muted", wordWrap=True)
         operating_layout.addWidget(self.guide)
         operating_layout.addStretch()
@@ -304,7 +304,7 @@ class Window(QMainWindow):
     def _settings(self, action):
         mhz = self.frequency.text().strip()
         hz = 0
-        if action == "talk" or (action == "listen" and self.rx_source.currentData() == "rtl"):
+        if action in ("talk", "listen"):
             try:
                 value = Decimal(mhz) * 1_000_000
                 if not value.is_finite() or not 0 < value <= 1_000_000_000 or value != int(value):
@@ -339,7 +339,7 @@ class Window(QMainWindow):
         self.talk.setEnabled(have_cable and (not busy or pending_talk or
                              (action in ("listen", "talk") and not stopping and not finishing)))
         self.guide.setText(
-            "For TX, select the same wide FM simplex channel and lowest power on the DM32."
+            "The station tunes the DM32. Select wide FM simplex and the lowest power for TX."
             if have_cable else "Connect and select a DM32 programming cable to transmit."
         )
         self.stop.setEnabled(busy and not stopping)

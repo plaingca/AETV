@@ -42,6 +42,35 @@ def test_discriminator_recovers_modem_across_unaligned_usb_reads():
     assert np.mean((np.asarray(decoded) - latents) ** 2) < .02
 
 
+def test_dm32_tune_waits_for_readback_and_rejects_split_tx(monkeypatch):
+    cable = object.__new__(wire.Cable)
+    old = {"rx_hz": "440140000", "tx_hz": "440140000"}
+    target = {"rx_hz": "432750000", "tx_hz": "432750000"}
+    replies = iter([old, old, target, {**target, "tx_hz": "437750000"}])
+    monkeypatch.setattr(cable, "_core_view", lambda: next(replies))
+    commands = []
+
+    def exchange(command, payload):
+        commands.append((command, payload))
+        return b"\x00"
+
+    monkeypatch.setattr(cable, "_exchange", exchange)
+    cable.tune(432_750_000)
+    with pytest.raises(OSError, match="simplex"):
+        cable.tune(432_750_000, transmit=True)
+    assert commands == [(wire.RADIO, struct.pack("<BI", wire.VFO_SET, 432_750_000))]
+
+
+def test_dm32_rejects_acknowledged_tune_without_frequency_change(monkeypatch):
+    cable = object.__new__(wire.Cable)
+    monkeypatch.setattr(cable, "_exchange", lambda *_: b"\x00")
+    monkeypatch.setattr(cable, "_core_view", lambda: {"rx_hz": "440140000", "tx_hz": "440140000"})
+    ticks = iter([0., 2.])
+    monkeypatch.setattr(wire.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(OSError, match="did not tune"):
+        cable.tune(432_750_000)
+
+
 def test_provider_preference_and_explicit_failure():
     providers = ["CPUExecutionProvider", "DmlExecutionProvider"]
     ort = type("ORT", (), {"get_available_providers": staticmethod(lambda: providers)})

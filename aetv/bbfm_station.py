@@ -113,6 +113,8 @@ def _dm32_pcm(settings, stopped, notify, *, set_bypass=lambda _: None):
         if stopped():
             return
         if not bypass:
+            if settings.frequency_hz:
+                cable.tune(settings.frequency_hz)
             with cable.session(gain=settings.radio_gain, wait=3):
                 set_bypass(False)
                 notify("Listening on DM32 discriminator · Legacy RX")
@@ -123,6 +125,8 @@ def _dm32_pcm(settings, stopped, notify, *, set_bypass=lambda _: None):
         retried_open = False
         while not stopped():
             try:
+                if settings.frequency_hz:
+                    cable.tune(settings.frequency_hz)
                 with cable.rx_bypass_session(gain=settings.radio_gain):
                     set_bypass(True)
                     notify("Listening on DM32 discriminator · BK4819 filter bypass active")
@@ -409,6 +413,7 @@ class Station:
                 raise OSError("Install the RadioFoundry BBFM TX RAM firmware before transmitting.")
             if aborted() or released():
                 return 0
+            cable.tune(settings.frequency_hz, transmit=True)
             mode = self._mode(settings, True)
             if aborted() or released():
                 return 0

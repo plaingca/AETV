@@ -49,8 +49,11 @@ model. Both ends must use the same over-the-air mode.
 
 ## Operate
 
-1. Choose a mode and receive source. With DM32 cable RX, tune the radio itself.
-   With RTL-SDR, enter the frequency in MHz and the dongle's index or serial.
+1. Choose a mode and receive source and enter the frequency in MHz. For DM32
+   cable RX or TX, the station reads the handheld's frequency, tunes its VFO
+   when needed, and verifies the frequency before opening the stream. TX
+   also requires the handheld's transmit frequency to match. For RTL-SDR,
+   enter the dongle's index or serial.
 2. Choose **Start listening**. Decoded speech plays on the selected speakers.
 3. Enter the radio's exact simplex frequency and select its programming cable
    to transmit. Choose **Start talking**, speak after the buffering status
