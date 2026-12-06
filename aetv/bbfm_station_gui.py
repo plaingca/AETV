@@ -173,11 +173,11 @@ class Window(QMainWindow):
         operating_layout.addWidget(self.guide)
         operating_layout.addStretch()
 
-        self.setup = QWidget()
-        setup_layout = QVBoxLayout(self.setup)
+        setup = QWidget()
+        setup_layout = QVBoxLayout(setup)
         setup_layout.setContentsMargins(0, 12, 0, 0)
         setup_layout.setSpacing(9)
-        self.tabs.addTab(self.setup, "Setup")
+        self.tabs.addTab(setup, "Setup")
         models = _panel(setup_layout)
         self.model_dir = _line("Extracted model folder")
         self.choose = QPushButton("Browse…")
@@ -217,6 +217,7 @@ class Window(QMainWindow):
         page.addWidget(self.error)
         self.model_mode = None
         self._port_override, self._mic_device, self._speaker_device = "", None, None
+        self.port.currentTextChanged.connect(self._controls)
         self._restore(overrides or {})
         self._devices(initial=True)
         self._mode_changed()
@@ -326,8 +327,13 @@ class Window(QMainWindow):
         action = self.job.action if busy else None
         pending_talk = action == "listen" and self.next_action == "talk"
         self.listen.setEnabled(not busy)
-        self.talk.setEnabled(not busy or pending_talk or
-                             (action in ("listen", "talk") and not stopping and not finishing))
+        have_cable = bool(self.port.currentText().strip())
+        self.talk.setEnabled(have_cable and (not busy or pending_talk or
+                             (action in ("listen", "talk") and not stopping and not finishing)))
+        self.guide.setText(
+            "For TX, select the same wide FM simplex channel and lowest power on the DM32."
+            if have_cable else "Connect and select a DM32 programming cable to transmit."
+        )
         self.stop.setEnabled(busy and not stopping)
         for control in (self.model_dir, self.choose, self.test, self.mic, self.speaker, self.callsign,
                         self.radio_gain, self.tx_peak, self.rtl_gain, self.rtl_ppm):
