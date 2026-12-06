@@ -68,6 +68,20 @@ zero-Hz center. This is the public `dr-bbfm` reference modem geometry, distinct
 from the 4,800-symbol/s radio demonstration described in the RADE paper.
 The radio accepts 8 kHz PCM for either mode.
 
+For KVAE through the programming cable, **Setup → DM32 RX equalizer → Use
+pilot-based MMSE for KVAE** enables an experimental correction for the DM32's
+receive audio response. A first-order compensation helps acquire the signal.
+The receiver then estimates the remaining distortion from each frame's sync
+word and uses the separate pilot symbols to decide whether to apply the MMSE
+correction. This uses the existing waveform and transmitter. The setting is
+off by default and applies only to KVAE cable reception.
+
+On two saved DM32 recordings of the same RF test fixture, this option
+recovered all 120 frames and 4.8 seconds of speech in each recording. The
+uncorrected runs recovered 13 and 26 frames, respectively. The matching
+RTL-SDR recording recovered 120 frames with either setting. These replay
+results cover one physical DM32 and one test fixture.
+
 ## Validation
 
 The firmware preserve-codec install and discriminator streaming were exercised

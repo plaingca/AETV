@@ -132,3 +132,17 @@ def test_rtl_only_station_disables_transmit_without_a_cable(station_window):
     assert window.listen.isEnabled()
     assert not window.talk.isEnabled()
     assert "programming cable" in window.guide.text()
+
+
+def test_dm32_pilot_mmse_is_opt_in_and_saved(station_window):
+    window = station_window
+    assert not window._settings("listen").dm32_pilot_mmse
+    assert window.dm32_pilot_mmse.isEnabled()
+    window.dm32_pilot_mmse.setChecked(True)
+    assert window._settings("listen").dm32_pilot_mmse
+    window._save()
+    window.dm32_pilot_mmse.setChecked(False)
+    window._restore({})
+    assert window.dm32_pilot_mmse.isChecked()
+    window.mode.setCurrentIndex(window.mode.findData("rade"))
+    assert not window.dm32_pilot_mmse.isEnabled()
