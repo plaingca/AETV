@@ -45,3 +45,39 @@ def test_provider_preference_and_explicit_failure():
     assert select_provider(ort, "cpu") == "CPUExecutionProvider"
     with pytest.raises(RuntimeError, match="CUDAExecutionProvider is unavailable"):
         select_provider(ort, "cuda")
+
+
+def test_rtl_transfer_stall_retries_in_sync_and_marks_discontinuity(monkeypatch):
+    from aetv import bbfm_station as station
+
+    routes = []
+
+    def stream(settings, stopped, notify, *, synchronous):
+        routes.append(synchronous)
+        if not synchronous:
+            yield b"earlier samples"
+            raise station._RTLStall()
+        yield b"samples after retry"
+
+    monkeypatch.setattr(station, "_rtl_stream", stream)
+    messages = []
+    assert list(station._rtl_pcm(None, lambda: False, messages.append)) == [
+        b"earlier samples", None, b"samples after retry",
+    ]
+    assert routes == [False, True]
+    assert "synchronous" in messages[0]
+
+
+def test_tx_refusal_explains_matching_channel_and_low_power(monkeypatch):
+    from contextlib import nullcontext
+
+    import serial
+
+    from aetv import bbfm_station as station
+    from aetv.bbfm_serial import OPEN_TIMED, StatusError
+
+    monkeypatch.setattr(serial, "Serial", lambda *_args, **_kw: nullcontext(object()))
+    monkeypatch.setattr(station, "Cable", lambda _port: object())
+    with pytest.raises(OSError, match="wide FM simplex, the exact frequency, and lowest power"):
+        with station.open_cable("test"):
+            raise StatusError(OPEN_TIMED, 7)

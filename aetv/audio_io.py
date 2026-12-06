@@ -753,7 +753,8 @@ class AudioPlaybackStream:
     """A persistent output for received program audio."""
 
     def __init__(self, rate: int, device: str | int | None = None, *, channels: int = 1,
-                 startup_buffer_s: float = 0.0):
+                 startup_buffer_s: float = 0.0, player=None):
+        self._player = player if player is not None else play_chunk_stream
         self._rate = int(rate)
         if channels not in {1, 2}:
             raise ValueError("output channels must be 1 or 2")
@@ -806,7 +807,7 @@ class AudioPlaybackStream:
 
     def _run(self) -> None:
         try:
-            play_chunk_stream(
+            self._player(
                 self._chunks(),
                 self._rate,
                 device=self._device,
@@ -816,9 +817,12 @@ class AudioPlaybackStream:
         except Exception as error:
             self._error = error
 
-    def write(self, audio: np.ndarray, *, on_start=None) -> bool:
+    def check(self) -> None:
         if self._error is not None:
             raise self._error
+
+    def write(self, audio: np.ndarray, *, on_start=None) -> bool:
+        self.check()
         if self._stop.is_set():
             return False
         samples = np.asarray(audio, dtype=np.float32).reshape(-1, self._channels)
@@ -839,7 +843,11 @@ class AudioPlaybackStream:
                     self.health["queue_high_water_samples"], self._queued_samples)
         return True
 
-    def close(self) -> None:
+    def close(self, *, drain=True) -> None:
+        if not drain:
+            self._stop.set()
+            self._thread.join(timeout=3.0)
+            return
         try:
             self._queue.put(self._sentinel, timeout=1.0)
             self._thread.join(timeout=5.0)

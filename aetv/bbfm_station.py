@@ -14,9 +14,10 @@ import numpy as np
 from scipy import signal
 
 from . import bbfm
+from .audio_io import AudioPlaybackStream, _play_chunk_stream_direct
 from .bbfm_cli import decode_stream, encode_stream
 from .bbfm_inference import OnnxKVAE
-from .bbfm_serial import Cable, StatusError, buffered_tx
+from .bbfm_serial import OPEN_RX, OPEN_TIMED, Cable, StatusError, buffered_tx
 from .qrl import keying_envelope
 from .sdr import rtl_iq_to_complex, start_rtl_iq
 from .sdr_dsp import IQDecimator, _oscillator
@@ -28,8 +29,12 @@ VOICE_RATE = 48_000
 MAX_SPEECH_SECONDS = 29
 SETUP_ERRORS = {
     1: "The radio does not recognize the sample command.",
-    2: "The radio does not support this sample command.",
-    4: "The radio refused the session. Check wide FM simplex, matching frequency and lowest power for TX.",
+    2: "The radio rejected the sample command settings.",
+    4: "The station sample command is unavailable in this firmware.",
+}
+SESSION_REFUSED = {
+    OPEN_RX: "The DM32 refused RX. Select an idle wide FM channel.",
+    OPEN_TIMED: "The DM32 refused TX. Check wide FM simplex, the exact frequency, and lowest power.",
 }
 
 
@@ -92,7 +97,8 @@ def open_cable(name):
         try:
             yield Cable(port)
         except StatusError as exc:
-            raise OSError(SETUP_ERRORS.get(exc.status, str(exc))) from exc
+            detail = SESSION_REFUSED.get(exc.operation) if exc.status == 7 else SETUP_ERRORS.get(exc.status)
+            raise OSError(detail or str(exc)) from exc
 
 
 def _dm32_pcm(settings, stopped, notify):
@@ -105,22 +111,48 @@ def _dm32_pcm(settings, stopped, notify):
 
 
 def _rtl_pcm(settings, stopped, notify):
+    delivered = False
+    try:
+        for chunk in _rtl_stream(settings, stopped, notify, synchronous=False):
+            delivered = True
+            yield chunk
+    except _RTLStall:
+        if not stopped():
+            notify("RTL-SDR USB transfer stalled. Trying synchronous reads…")
+            if delivered:
+                yield None
+            yield from _rtl_stream(settings, stopped, notify, synchronous=True)
+
+
+class _RTLStall(OSError):
+    pass
+
+
+def _rtl_stream(settings, stopped, notify, *, synchronous):
     config = SimpleNamespace(rtl_serial=settings.rtl_serial, rtl_rx_gain=settings.rtl_gain)
     tune_hz = settings.frequency_hz - TUNE_OFFSET
     detector = FMDiscriminator(TUNE_OFFSET - tune_hz * settings.rtl_ppm * 1e-6)
-    with start_rtl_iq(config, tune_hz, IQ_RATE) as process:
+    with start_rtl_iq(config, tune_hz, IQ_RATE, synchronous=synchronous) as process:
         last = time.monotonic()
+        stalled = Event()
         finished = Event()
+        usb_error = Event()
 
         def watch():
             while not finished.wait(.1):
-                if stopped() or time.monotonic() - last >= 4:
+                if stopped():
+                    process.kill()
+                    return
+                if time.monotonic() - last >= 4:
+                    stalled.set()
                     process.kill()
                     return
 
         def logs():
             for msg in iter(process.stderr.readline, b""):
                 text = msg.decode(errors="replace").strip()
+                if "usbfs buffer size" in text or "Failed to submit transfer" in text:
+                    usb_error.set()
                 if text and any(word in text.lower() for word in ("error", "failed", "usb_claim")):
                     notify(text)
 
@@ -135,12 +167,16 @@ def _rtl_pcm(settings, stopped, notify):
                 if not data:
                     if stopped():
                         return
+                    log_reader.join(timeout=.1)
+                    if not synchronous and (usb_error.is_set() or stalled.is_set()):
+                        raise _RTLStall()
                     raise OSError("RTL-SDR stopped streaming. Check the device, driver, and whether another app owns it.")
                 if len(data) % 2:
                     raise OSError("RTL-SDR returned an incomplete I/Q sample.")
                 last = time.monotonic()
                 if not announced:
-                    notify(f"Listening on {settings.frequency_hz / 1e6:.6f} MHz · RTL-SDR {settings.rtl_serial}")
+                    detail = " · Synchronous USB" if synchronous else ""
+                    notify(f"Listening on {settings.frequency_hz / 1e6:.6f} MHz · RTL-SDR {settings.rtl_serial}{detail}")
                     announced = True
                 yield detector.feed(data)
         finally:
@@ -153,9 +189,9 @@ def _rtl_pcm(settings, stopped, notify):
 
 
 @contextmanager
-def queued_pcm(source, stopped, notify):
+def queued_pcm(source, stopped, notify, *, blocks=8):
     """Keep cable reads and IQ ingestion independent of model inference."""
-    queue = Queue(maxsize=8)
+    queue = Queue(maxsize=blocks)
     finished, local_stop = Event(), Event()
     failure = []
 
@@ -264,8 +300,6 @@ class Station:
             yield from decode_stream(mode, tracked(), receiver, voice_eq=True)
 
     def listen(self, settings, stopped, notify, report, *, pcm=None, playback=None):
-        import sounddevice as sd
-
         mode = self._mode(settings, False)
         notify(f"Receiver ready · {mode.provider}")
         if pcm is not None:
@@ -274,57 +308,71 @@ class Station:
         source = _dm32_pcm if settings.rx_source == "dm32" else _rtl_pcm
         if settings.rx_source == "rtl" and settings.frequency_hz < 24_000_000:
             raise ValueError("Enter a valid receive frequency in MHz.")
-        with sd.OutputStream(device=settings.speaker, samplerate=VOICE_RATE, channels=1,
-                             dtype="float32", latency="high") as out:
-            with queued_pcm(lambda done: source(settings, done, notify), stopped, notify) as chunks:
-                for audio in self._receive(settings, mode, chunks, report):
+        # A speaker may block for several device periods. Leave cable reads
+        # and decode paced by the radio and keep playback on its own clock.
+        out = AudioPlaybackStream(VOICE_RATE, settings.speaker, startup_buffer_s=.2,
+                                  player=_play_chunk_stream_direct)
+        try:
+            with queued_pcm(lambda done: source(settings, done, notify), stopped, notify,
+                            blocks=8 if settings.rx_source == "dm32" else 24) as chunks:
+                def checked():
+                    for chunk in chunks:
+                        out.check()
+                        yield chunk
+
+                for audio in self._receive(settings, mode, checked(), report):
                     if stopped():
                         break
-                    out.write(np.ascontiguousarray(audio, np.float32)[:, None])
+                    if not out.write(audio):
+                        notify("Speaker playback fell behind. Some audio was skipped.")
                     if playback is not None:
                         playback(audio)
+        finally:
+            out.close(drain=not stopped())
 
     def transmit(self, settings, released, aborted, notify, *, speech=None):
         if not 0 < settings.frequency_hz <= 1_000_000_000:
             raise ValueError("Enter the exact wide FM simplex frequency in MHz.")
-        mode = self._mode(settings, True)
-        if aborted():
-            return 0
-        notify(f"Buffering microphone · {mode.provider}")
         station_id = _id_pcm(settings.callsign) if settings.callsign else b""
         max_seconds = min(MAX_SPEECH_SECONDS, 38 - 2 * len(station_id) / 8000)
         if max_seconds < 5:
             raise ValueError("Use a shorter call sign for automatic Morse identification.")
-        if speech is None:
-            speech = _microphone(settings, lambda: released() or aborted(), max_seconds)
-
-        def wire():
-            source = iter(speech)
-            try:
-                first = next(source, None)
-                if first is None or aborted():
-                    return
-                if station_id:
-                    yield station_id
-                chunks = chain((first,), source)
-                if settings.mode == "rade":
-                    yield from mode.transmit(chunks)
-                else:
-                    yield from encode_stream(mode, chunks, drive=.90, protection=bbfm.SPECTRAL_TIGHT_PROTECTION)
-                if station_id:
-                    yield station_id
-            finally:
-                close = getattr(source, "close", None)
-                if close is not None:
-                    close()
-
-        with buffered_tx(wire()) as queue:
-            first = next(queue, None)
-            if first is None or aborted():
+        with open_cable(settings.port) as cable:
+            if not cable.tx_ram_supported():
+                raise OSError("Install the RadioFoundry BBFM TX RAM firmware before transmitting.")
+            if aborted() or released():
                 return 0
-            with open_cable(settings.port) as cable:
-                if not cable.tx_ram_supported():
-                    raise OSError("Install the RadioFoundry BBFM TX RAM firmware before transmitting.")
+            mode = self._mode(settings, True)
+            if aborted() or released():
+                return 0
+            notify(f"Buffering microphone · {mode.provider}")
+            if speech is None:
+                speech = _microphone(settings, lambda: released() or aborted(), max_seconds)
+
+            def wire():
+                source = iter(speech)
+                try:
+                    first = next(source, None)
+                    if first is None or aborted():
+                        return
+                    if station_id:
+                        yield station_id
+                    chunks = chain((first,), source)
+                    if settings.mode == "rade":
+                        yield from mode.transmit(chunks)
+                    else:
+                        yield from encode_stream(mode, chunks, drive=.90, protection=bbfm.SPECTRAL_TIGHT_PROTECTION)
+                    if station_id:
+                        yield station_id
+                finally:
+                    close = getattr(source, "close", None)
+                    if close is not None:
+                        close()
+
+            with buffered_tx(wire()) as queue:
+                first = next(queue, None)
+                if first is None or aborted():
+                    return 0
                 with cable.session(tx_peak=settings.tx_peak, auto_hz=settings.frequency_hz, duration_ms=40000, wait=3):
                     notify("Transmitting on DM32")
                     return cable.send(chain((first,), queue), stopped=aborted)

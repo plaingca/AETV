@@ -86,6 +86,7 @@ class StatusError(OSError):
     def __init__(self, operation, status):
         super().__init__(f"radio refused sample operation {operation} (status {status})")
         self.status = status
+        self.operation = operation
 
 
 class Cable:

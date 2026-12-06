@@ -1,11 +1,11 @@
 """Desktop controls for AETV BBFM stations."""
 
 import argparse
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException
 from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, Signal
+from PySide6.QtCore import QSettings, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
@@ -16,6 +16,11 @@ from .bbfm_station import Station, StationSettings
 
 MODES = {"kvae": "KVAE-Audio · High quality", "rade": "RADE BBFM · LMR60"}
 COMPUTE = {"auto": "Automatic (GPU preferred)", "directml": "DirectML", "cuda": "CUDA", "cpu": "CPU"}
+PROVIDER_NAMES = {
+    "DmlExecutionProvider": "DirectML",
+    "CUDAExecutionProvider": "NVIDIA CUDA",
+    "CPUExecutionProvider": "CPU",
+}
 STYLE = """
 QMainWindow, QWidget#station { background:#101924; color:#e4edf3; }
 QLabel { color:#e4edf3; }
@@ -73,14 +78,13 @@ def _panel(parent):
     return layout
 
 
-class Job(QObject):
+class Job(QThread):
     status = Signal(str)
     stats = Signal(str)
     failed = Signal(str)
-    done = Signal()
 
-    def __init__(self, station, action, settings):
-        super().__init__()
+    def __init__(self, parent, station, action, settings):
+        super().__init__(parent)
         self.station, self.action, self.settings = station, action, settings
         self.stop = Event()
         self.release = Event()
@@ -92,16 +96,16 @@ class Job(QObject):
                     pass
             elif self.action == "talk":
                 count = self.station.transmit(self.settings, self.release.is_set, self.stop.is_set, self.status.emit)
-                if count:
-                    self.status.emit(f"Over complete · {count / 8000:.1f} s on the modem")
+                if not self.stop.is_set():
+                    self.status.emit(f"Over complete · {count / 8000:.1f} s on the modem" if count else
+                                     "Over ended · No audio sent")
             else:
                 provider = self.station.test(self.settings)
-                self.status.emit(f"Models ready · {provider}")
+                if not self.stop.is_set():
+                    self.status.emit(f"Models ready · {PROVIDER_NAMES.get(provider, provider)}")
         except Exception as exc:
             if not self.stop.is_set():
                 self.failed.emit(str(exc))
-        finally:
-            self.done.emit()
 
 
 class Window(QMainWindow):
@@ -112,7 +116,7 @@ class Window(QMainWindow):
         self.setMinimumSize(560, 510)
         self.station = Station()
         self.config = QSettings("AETV", "BBFM Station")
-        self.thread = self.job = None
+        self.job = None
         self.next_action = None
         self.return_to_rx = False
         self.closing = False
@@ -146,9 +150,9 @@ class Window(QMainWindow):
         tuners.addRow("Frequency (MHz)", self.frequency)
         self.port = QComboBox(editable=True)
         self.port.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        refresh = QPushButton("Refresh")
-        refresh.clicked.connect(self._devices)
-        tuners.addRow("DM32 cable", _row(self.port, refresh))
+        self.refresh = QPushButton("Refresh")
+        self.refresh.clicked.connect(lambda: self._devices())
+        tuners.addRow("DM32 cable", _row(self.port, self.refresh))
         self.rtl_serial = _line("Index or serial")
         tuners.addRow("RTL device", self.rtl_serial)
 
@@ -169,16 +173,16 @@ class Window(QMainWindow):
         operating_layout.addWidget(self.guide)
         operating_layout.addStretch()
 
-        setup = QWidget()
-        setup_layout = QVBoxLayout(setup)
+        self.setup = QWidget()
+        setup_layout = QVBoxLayout(self.setup)
         setup_layout.setContentsMargins(0, 12, 0, 0)
         setup_layout.setSpacing(9)
-        self.tabs.addTab(setup, "Setup")
+        self.tabs.addTab(self.setup, "Setup")
         models = _panel(setup_layout)
         self.model_dir = _line("Extracted model folder")
-        choose = QPushButton("Browse…")
-        choose.clicked.connect(self._choose_models)
-        models.addRow("Models", _row(self.model_dir, choose))
+        self.choose = QPushButton("Browse…")
+        self.choose.clicked.connect(self._choose_models)
+        models.addRow("Models", _row(self.model_dir, self.choose))
         self.compute = _combo(COMPUTE)
         models.addRow("KVAE inference", self.compute)
         self.test = QPushButton("Test inference")
@@ -214,7 +218,7 @@ class Window(QMainWindow):
         self.model_mode = None
         self._port_override, self._mic_device, self._speaker_device = "", None, None
         self._restore(overrides or {})
-        self._devices()
+        self._devices(initial=True)
         self._mode_changed()
         self._controls()
 
@@ -234,10 +238,10 @@ class Window(QMainWindow):
             self.config.setValue(f'models/{self.mode.currentData()}', overrides["model_dir"])
             self.model_mode = None
 
-    def _devices(self):
+    def _devices(self, *, initial=False):
         from serial.tools import list_ports
 
-        current = self.port.currentText().strip() or self._port_override
+        current = self._port_override if initial else self.port.currentText().strip()
         self.port.clear()
         ports = sorted(port.device for port in list_ports.comports() if port.vid is not None)
         self.port.addItems(ports)
@@ -254,13 +258,12 @@ class Window(QMainWindow):
             pass
         for control, kind, restored in ((self.mic, "input", self._mic_device),
                                         (self.speaker, "output", self._speaker_device)):
-            selected = control.currentData()
+            value = restored if initial else control.currentData()
             control.clear()
             control.addItem("System default", None)
             for i, info in enumerate(audio_devices):
                 if info[f"max_{kind}_channels"]:
                     control.addItem(info["name"], i)
-            value = selected if selected is not None else restored
             if value is not None:
                 control.setCurrentIndex(max(0, control.findData(int(value))))
 
@@ -299,7 +302,7 @@ class Window(QMainWindow):
                 if not value.is_finite() or not 0 < value <= 1_000_000_000 or value != int(value):
                     raise ValueError
                 hz = int(value)
-            except (InvalidOperation, ValueError):
+            except (DecimalException, ValueError):
                 raise ValueError("Enter the channel frequency in MHz, such as 432.750.") from None
         needs_cable = action == "talk" or (action == "listen" and self.rx_source.currentData() == "dm32")
         if needs_cable and not self.port.currentText().strip():
@@ -318,15 +321,23 @@ class Window(QMainWindow):
         if not hasattr(self, "listen"):
             return
         busy = self.job is not None
+        stopping = busy and self.job.stop.is_set()
+        finishing = busy and self.job.release.is_set()
         action = self.job.action if busy else None
+        pending_talk = action == "listen" and self.next_action == "talk"
         self.listen.setEnabled(not busy)
-        self.talk.setEnabled(not busy or action in ("listen", "talk"))
-        self.stop.setEnabled(busy)
-        self.test.setEnabled(not busy)
-        self.rtl_serial.setEnabled(not busy and self.rx_source.currentData() == "rtl")
-        for control in (self.mode, self.rx_source, self.port, self.frequency):
+        self.talk.setEnabled(not busy or pending_talk or
+                             (action in ("listen", "talk") and not stopping and not finishing))
+        self.stop.setEnabled(busy and not stopping)
+        for control in (self.model_dir, self.choose, self.test, self.mic, self.speaker, self.callsign,
+                        self.radio_gain, self.tx_peak, self.rtl_gain, self.rtl_ppm):
             control.setEnabled(not busy)
-        self.talk.setText("Finish over" if self.talking else "Start talking")
+        self.compute.setEnabled(not busy and self.model_mode == "kvae")
+        self.rtl_serial.setEnabled(not busy and self.rx_source.currentData() == "rtl")
+        for control in (self.mode, self.rx_source, self.port, self.frequency, self.refresh):
+            control.setEnabled(not busy)
+        self.talk.setText("Finishing over…" if finishing else
+                          "Finish over" if self.talking else "Start talking")
 
     def _start(self, action):
         if self.job:
@@ -339,17 +350,13 @@ class Window(QMainWindow):
             self._failed(str(exc))
             return
         self._save()
-        self.job = Job(self.station, action, settings)
-        self.thread = QThread(self)
-        self.job.moveToThread(self.thread)
-        self.thread.started.connect(self.job.run)
-        self.job.status.connect(self.status.setText)
-        self.job.stats.connect(self.stats.setText)
-        self.job.failed.connect(self._failed)
-        self.job.done.connect(self.thread.quit)
-        self.job.done.connect(self.job.deleteLater)
-        self.thread.finished.connect(self._finished)
-        self.thread.start()
+        self.job = Job(self, self.station, action, settings)
+        queued = Qt.ConnectionType.QueuedConnection
+        self.job.status.connect(self._show_status, queued)
+        self.job.stats.connect(self.stats.setText, queued)
+        self.job.failed.connect(self._failed, queued)
+        self.job.finished.connect(self._finished, queued)
+        self.job.start()
         self.status.setText("Preparing inference…")
         self._controls()
 
@@ -361,10 +368,10 @@ class Window(QMainWindow):
             self.talking = False
             if self.job.action == "talk":
                 self.job.release.set()
-                self.talk.setEnabled(False)
-                self.talk.setText("Finishing…")
+                self.status.setText("Finishing over…")
             else:
                 self.next_action = "listen"
+            self._controls()
             return
         try:
             self._settings("talk")
@@ -376,6 +383,7 @@ class Window(QMainWindow):
             self.return_to_rx = True
             self.next_action = "talk"
             self.job.stop.set()
+            self.status.setText("Switching to transmit…")
             self._controls()
         else:
             self.return_to_rx = False
@@ -386,18 +394,30 @@ class Window(QMainWindow):
         self.next_action = None
         if self.job:
             self.job.stop.set()
-            self.talk.setEnabled(False)
+            self.status.setText("Stopping…")
+            self._controls()
 
+    @Slot(str)
+    def _show_status(self, text):
+        if self.job and not self.job.stop.is_set():
+            for key, label in PROVIDER_NAMES.items():
+                text = text.replace(key, label)
+            self.status.setText(text)
+
+    @Slot(str)
     def _failed(self, message):
         self.status.setText("Station needs attention")
         self.error.setText(message)
         self.error.show()
         self.return_to_rx = False
 
+    @Slot()
     def _finished(self):
         action = self.job.action
-        self.thread.deleteLater()
-        self.thread = self.job = None
+        stopped = self.job.stop.is_set()
+        self.job.wait()
+        self.job.deleteLater()
+        self.job = None
         if self.closing:
             self.close()
             return
@@ -410,6 +430,9 @@ class Window(QMainWindow):
         self.next_action = None
         if following:
             self._start(following)
+        elif stopped:
+            self.status.setText({"listen": "Listening stopped", "talk": "Transmission stopped",
+                                 "test": "Inference test stopped"}[action])
         elif action == "listen" and not self.error.isVisible():
             self.status.setText("Listening stopped")
         self._controls()

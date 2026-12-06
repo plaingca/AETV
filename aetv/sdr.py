@@ -58,12 +58,14 @@ def _rtl_process_options():
     return options
 
 
-def start_rtl_iq(settings, frequency_hz, sample_rate, *, stderr=subprocess.PIPE):
+def start_rtl_iq(settings, frequency_hz, sample_rate, *, stderr=subprocess.PIPE, synchronous=False):
     """Open a selected RTL-SDR's unsigned interleaved I/Q stream."""
     command = [
         rtl_executable(), "-d", settings.rtl_serial, "-f", str(round(frequency_hz)),
         "-s", str(sample_rate), "-g", str(settings.rtl_rx_gain), "-b", "65536", "-",
     ]
+    if synchronous:
+        command.insert(-1, "-S")
     return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, **_rtl_process_options())
 
 
