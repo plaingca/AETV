@@ -78,9 +78,11 @@ off by default and applies only to KVAE cable reception.
 
 On two saved DM32 recordings of the same RF test fixture, this option
 recovered all 120 frames and 4.8 seconds of speech in each recording. The
-uncorrected runs recovered 13 and 26 frames, respectively. The matching
-RTL-SDR recording recovered 120 frames with either setting. These replay
-results cover one physical DM32 and one test fixture.
+uncorrected runs recovered 13 and 26 frames, respectively. A fresh over-the-air
+burst with a different 4.8-second utterance and the standard embedded pilots
+also recovered 120 frames with the option enabled, versus 13 frames with it off.
+The corrected speech scored 0.711 STOI, compared with 0.968 from the matching
+RTL-SDR capture. These tests cover one physical DM32.
 
 ## Validation
 
