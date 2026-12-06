@@ -1,5 +1,6 @@
 """Build the Windows BBFM Station executable from the active build environment."""
 import argparse
+from importlib.metadata import distributions
 from pathlib import Path
 import shutil
 import subprocess
@@ -39,6 +40,18 @@ def main():
     # As in the main Windows build, let Qt use the Windows ICU layer.
     (app / "_internal/icuuc.dll").unlink(missing_ok=True)
     shutil.copyfile(imageio_ffmpeg.get_ffmpeg_exe(), app / "ffmpeg.exe")
+    licenses = app / "licenses/python"
+    licenses.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", licenses / "CPython.txt")
+    for dist in distributions():
+        for file in dist.files or ():
+            if file.is_absolute() or ".." in file.parts:
+                continue
+            if ("licenses" in (part.lower() for part in file.parts)
+                    or file.name.lower().startswith(("license", "copying", "thirdpartynotices"))):
+                dest = licenses / dist.metadata["Name"] / file
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(dist.locate_file(file), dest)
 
 
 if __name__ == "__main__":

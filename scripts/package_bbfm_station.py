@@ -21,8 +21,10 @@ def package(args, rade):
                 raise ValueError("KVAE model download failed its SHA-256 check")
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=4) as archive:
         for path in launchers:
-            eol = "\r\n" if args.platform == "windows" else "\n"
-            archive.writestr(path.name, path.read_text(encoding="utf8").replace("\n", eol))
+            if args.platform == "windows":
+                archive.writestr(path.name, path.read_text(encoding="utf8").replace("\n", "\r\n"))
+            else:
+                archive.write(path, path.name)
         archive.write(ROOT / "LICENSE", "AETV-LICENSE.txt")
         archive.write(ROOT / "docs/bbfm-station.md", "START-HERE.md")
         if args.platform == "windows":
@@ -37,6 +39,7 @@ def package(args, rade):
                                 shutil.copyfileobj(src, dest, 1024 * 1024)
             for name in ("NOTICE", "FFMPEG-NOTICE.txt", "SDR-NOTICE.txt"):
                 archive.write(ROOT / name, name)
+            archive.write(ROOT / "docs/sdr-portable-setup.md", "sdr-portable-setup.md")
             for prefix in ("drivers", "licenses", "sources"):
                 for path in sorted((args.rtl / prefix).rglob("*")):
                     if path.is_file():
