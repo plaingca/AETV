@@ -90,10 +90,11 @@ def test_finish_over_returns_to_previous_receiver(station_window):
 
     class HalfDuplexBench:
         def listen(self, settings, stopped, notify, report):
-            visits.append("rx")
+            visits.append("filters bypassed")
             notify("Listening on DM32 discriminator")
             while not stopped():
                 time.sleep(.01)
+            visits.append("filters restored")
             return iter(())
 
         def transmit(self, settings, released, aborted, notify):
@@ -110,10 +111,37 @@ def test_finish_over_returns_to_previous_receiver(station_window):
     wait_for(lambda: window.status.text() == "Transmitting on DM32")
     click(window.talk)
     assert window.talk.text() == "Finishing over…"
-    wait_for(lambda: visits == ["rx", "tx", "rx"] and window.status.text() == "Listening on DM32 discriminator")
+    wait_for(lambda: visits == ["filters bypassed", "filters restored", "tx", "filters bypassed"]
+             and window.status.text() == "Listening on DM32 discriminator")
     click(window.stop)
     wait_for(lambda: window.job is None)
     assert window.status.text() == "Listening stopped"
+
+
+def test_ptt_is_cancelled_if_dm32_receive_cleanup_fails(station_window):
+    window = station_window
+    transmitted = Event()
+
+    class HalfDuplexBench:
+        def listen(self, settings, stopped, notify, report):
+            notify("Listening on DM32 discriminator · BK4819 filter bypass active")
+            while not stopped():
+                time.sleep(.01)
+            raise OSError("DM32 RX filter restoration could not be confirmed")
+
+        def transmit(self, *_args):
+            transmitted.set()
+            return 0
+
+    window.station = HalfDuplexBench()
+    click(window.listen)
+    wait_for(lambda: "bypass active" in window.status.text())
+    click(window.talk)
+    wait_for(lambda: window.job is None and window.error.isVisible())
+    assert not transmitted.is_set()
+    assert window.status.text() == "Station needs attention"
+    assert "restoration could not be confirmed" in window.error.text()
+    assert window.talk.text() == "Start talking"
 
 
 def test_rejects_out_of_range_frequency_without_starting_worker(station_window):
