@@ -243,7 +243,16 @@ def test_station_does_not_fallback_on_failed_bypass_probe(listen_on_cable, repor
 
 def test_station_does_not_fallback_when_bypass_open_is_refused(listen_on_cable):
     with pytest.raises(OSError, match="refused RX filter bypass"):
-        listen_on_cable([(wire.RX_BYPASS_INFO, AVAILABLE), (wire.OPEN_RX_BYPASS, b"\x07")])
+        listen_on_cable([(wire.RX_BYPASS_INFO, AVAILABLE), (wire.OPEN_RX_BYPASS, b"\x07"),
+                         (wire.OPEN_RX_BYPASS, b"\x07")])
+
+
+def test_station_retries_open_if_previous_tx_is_releasing(listen_on_cable):
+    messages, equalizers, _ = listen_on_cable([
+        (wire.RX_BYPASS_INFO, AVAILABLE), (wire.OPEN_RX_BYPASS, b"\x07"), *raw_open(),
+        (wire.READ, SAMPLES), *raw_close()])
+    assert "BK4819 filter bypass active" in messages[-1]
+    assert equalizers == [None]
 
 
 def test_station_stops_bypass_if_open_acknowledgement_is_corrupted(listen_on_cable):

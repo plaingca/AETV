@@ -120,6 +120,7 @@ def _dm32_pcm(settings, stopped, notify, *, set_bypass=lambda _: None):
             return
 
         reopening = False
+        retried_open = False
         while not stopped():
             try:
                 with cable.rx_bypass_session(gain=settings.radio_gain):
@@ -133,9 +134,13 @@ def _dm32_pcm(settings, stopped, notify, *, set_bypass=lambda _: None):
                                 or cable.status()[0] != IDLE):
                             raise
             except StatusError as exc:
-                if not (reopening and exc.operation == OPEN_RX_BYPASS and exc.status == REFUSED):
+                if (exc.operation != OPEN_RX_BYPASS or exc.status != REFUSED
+                        or (retried_open and not reopening)):
                     raise
-                time.sleep(.15)
+                # A timed TX STOP is acknowledged before the radio task
+                # releases the stream. Try once more on initial entry.
+                retried_open = True
+                time.sleep(.2)
                 continue
             if not stopped():
                 reopening = True
