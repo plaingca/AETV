@@ -130,6 +130,11 @@ class Waterfall(QWidget):
             self._band_lo, self._band_hi = mode.geometry.tx_bandpass
         self._reset_scaling()
 
+    def set_audio_band(self, fs, low, high):
+        self._fs = fs
+        self._band_lo, self._band_hi = low, high
+        self._reset_scaling()
+
     def _reset_scaling(self) -> None:
         self._display_floor = None
         self._display_ceiling = None

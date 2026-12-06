@@ -221,7 +221,7 @@ def _decoded_speech(codec, chunks, receiver):
         yield pcm
 
 
-def _voice_shelf(chunks):
+def _voice_shelf(chunks, on_burst_end=None):
     delay = VOICE_RATE // 100
     # Linear phase gives the low shelf a fixed 10 ms delay. Drop the initial
     # filter delay and drain the corresponding tail at each burst boundary.
@@ -235,6 +235,8 @@ def _voice_shelf(chunks):
             if skip < delay:
                 tail, _ = signal.lfilter(taps, denominator, np.zeros(delay, np.float32), zi=state)
                 yield tail[skip:]
+                if on_burst_end is not None:
+                    on_burst_end()
             state.fill(0)
             skip = delay
             continue
@@ -245,9 +247,9 @@ def _voice_shelf(chunks):
             yield filtered[drop:]
 
 
-def decode_stream(codec, chunks, receiver, *, voice_eq=False):
+def decode_stream(codec, chunks, receiver, *, voice_eq=False, on_burst_end=None):
     speech = _decoded_speech(codec, chunks, receiver)
-    return _voice_shelf(speech) if voice_eq else (pcm for pcm in speech if pcm is not None)
+    return _voice_shelf(speech, on_burst_end) if voice_eq else (pcm for pcm in speech if pcm is not None)
 
 
 def _write_speech(path, stream, play=None):

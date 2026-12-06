@@ -1,12 +1,14 @@
 """Half-duplex station sessions and RTL-SDR discriminator for BBFM."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from pathlib import Path
 from queue import Empty, Full, Queue
 import subprocess
-from threading import Event, Thread
+import tempfile
+from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace
 
@@ -14,20 +16,25 @@ import numpy as np
 from scipy import signal
 
 from . import bbfm
-from .audio_io import AudioPlaybackStream, _play_chunk_stream_direct
+from .audio_io import AudioPlaybackStream, StreamResampler, _play_chunk_stream_direct
 from .bbfm_cli import decode_stream, encode_stream
 from .bbfm_inference import OnnxKVAE
 from .bbfm_pilot_mmse import PilotMMSE, compensate_dm32_deemphasis
 from .bbfm_serial import (IDLE, OPEN_RX, OPEN_RX_BYPASS, OPEN_TIMED, READ, REFUSED,
                           Cable, StatusError, buffered_tx)
+from .bbfm_stream import GROUP
+from .ffmpeg import ffmpeg_executable
 from .qrl import keying_envelope
-from .sdr import rtl_iq_to_complex, start_rtl_iq
+from .ringbuffer import RingBuffer
+from .sdr import IQPreview, open_pluto, rtl_iq_to_complex, start_rtl_iq, stop_pluto_tx
 from .sdr_dsp import IQDecimator, _oscillator
 
 IQ_RATE = 1_024_000
 IF_RATE = 32_000
 TUNE_OFFSET = 90_000
 VOICE_RATE = 48_000
+PLUTO_RATE = 2_400_000
+PLUTO_OFFSET = 100_000
 MAX_SPEECH_SECONDS = 29
 SETUP_ERRORS = {
     1: "The radio does not recognize the sample command.",
@@ -58,15 +65,50 @@ class StationSettings:
     mic: int | None = None
     speaker: int | None = None
     dm32_pilot_mmse: bool = False
+    tx_source: str = "dm32"
+    pluto_uri: str = "ip:192.168.2.1"
+    pluto_rx_gain: float = 40.
+    pluto_tx_gain: float = -65.
+    pluto_tx_correction: int = 0
+
+
+class ReceiveMonitor:
+    def __init__(self, settings):
+        self.rf = settings.rx_source != "dm32"
+        if self.rf:
+            pluto = settings.rx_source == "pluto"
+            lo = settings.frequency_hz - (PLUTO_OFFSET if pluto else TUNE_OFFSET)
+            if not pluto:
+                lo += lo * settings.rtl_ppm * 1e-6
+            self.ring = IQPreview(PLUTO_RATE if pluto else IQ_RATE, settings.frequency_hz,
+                                  bandwidth_hz=25_000, lo_hz=lo)
+        else:
+            self.ring = RingBuffer(.5, 8000)
+        self.level = "RSSI —"
+        self.next_read = 0.
+        self.next_preview = 0.
+
+    def iq(self, samples):
+        now = time.monotonic()
+        if now >= self.next_preview:
+            self.next_preview = now + .07
+            self.ring.write(samples)
+
+    def measure(self, read):
+        now = time.monotonic()
+        if now >= self.next_read:
+            self.next_read = now + .5
+            self.level = read()
 
 
 class FMDiscriminator:
     """Continuous discriminator with offset tuning and a 16.6 kHz IF."""
-    def __init__(self, offset=TUNE_OFFSET, fullscale_hz=5000):
+    def __init__(self, offset=TUNE_OFFSET, fullscale_hz=5000, rate=IQ_RATE):
+        self.rate = rate
         self.offset = offset
         self.scale = IF_RATE * 127 / (2 * np.pi * fullscale_hz)
         self.position = 0
-        self.decimator = IQDecimator(IQ_RATE // IF_RATE)
+        self.decimator = IQDecimator(rate // IF_RATE)
         self.if_filter = signal.firwin(129, 8300, fs=IF_RATE)
         self.audio_filter = signal.firwin(97, 3650, fs=IF_RATE)
         self.if_state = np.zeros(len(self.if_filter) - 1, np.complex64)
@@ -75,9 +117,11 @@ class FMDiscriminator:
         self.if_count = 0
 
     def feed(self, raw):
-        iq = rtl_iq_to_complex(np.frombuffer(raw, np.uint8))
+        return self.feed_iq(rtl_iq_to_complex(np.frombuffer(raw, np.uint8)))
+
+    def feed_iq(self, iq):
         samples = self.decimator.feed(
-            iq * _oscillator(self.position, len(iq), -self.offset, IQ_RATE))
+            iq * _oscillator(self.position, len(iq), -self.offset, self.rate))
         self.position += len(iq)
         if not samples.size:
             return b""
@@ -105,29 +149,39 @@ def open_cable(name):
             raise OSError(detail or str(exc)) from exc
 
 
-def _dm32_pcm(settings, stopped, notify, *, set_bypass=lambda _: None):
+def _dm32_pcm(settings, stopped, notify, *, set_bypass=lambda _: None, monitor=None):
     with open_cable(settings.port) as cable:
+        def samples():
+            for chunk in cable.receive(float("inf"), stopped=stopped):
+                if monitor is not None:
+                    monitor.measure(cable.rssi_label)
+                yield chunk
+
         if not cable.flat_rx_supported():
             raise OSError("This firmware does not advertise discriminator RX. Install the station's RadioFoundry build.")
         bypass = cable.rx_bypass_supported()
         if stopped():
             return
         if not bypass:
+            if settings.frequency_hz:
+                cable.tune(settings.frequency_hz)
             with cable.session(gain=settings.radio_gain, wait=3):
                 set_bypass(False)
                 notify("Listening on DM32 discriminator · Legacy RX")
-                yield from cable.receive(float("inf"), stopped=stopped)
+                yield from samples()
             return
 
         reopening = False
         retried_open = False
         while not stopped():
             try:
+                if settings.frequency_hz:
+                    cable.tune(settings.frequency_hz)
                 with cable.rx_bypass_session(gain=settings.radio_gain):
                     set_bypass(True)
                     notify("Listening on DM32 discriminator · BK4819 filter bypass active")
                     try:
-                        yield from cable.receive(float("inf"), stopped=stopped)
+                        yield from samples()
                     except StatusError as exc:
                         # A radio-side retune or mode change closes the session.
                         if (exc.operation != READ or exc.status != REFUSED
@@ -148,10 +202,10 @@ def _dm32_pcm(settings, stopped, notify, *, set_bypass=lambda _: None):
                 yield None
 
 
-def _rtl_pcm(settings, stopped, notify):
+def _rtl_pcm(settings, stopped, notify, monitor=None):
     delivered = False
     try:
-        for chunk in _rtl_stream(settings, stopped, notify, synchronous=False):
+        for chunk in _rtl_stream(settings, stopped, notify, synchronous=False, monitor=monitor):
             delivered = True
             yield chunk
     except _RTLStall:
@@ -159,14 +213,14 @@ def _rtl_pcm(settings, stopped, notify):
             notify("RTL-SDR USB transfer stalled. Trying synchronous reads…")
             if delivered:
                 yield None
-            yield from _rtl_stream(settings, stopped, notify, synchronous=True)
+            yield from _rtl_stream(settings, stopped, notify, synchronous=True, monitor=monitor)
 
 
 class _RTLStall(OSError):
     pass
 
 
-def _rtl_stream(settings, stopped, notify, *, synchronous):
+def _rtl_stream(settings, stopped, notify, *, synchronous, monitor=None):
     config = SimpleNamespace(rtl_serial=settings.rtl_serial, rtl_rx_gain=settings.rtl_gain)
     tune_hz = settings.frequency_hz - TUNE_OFFSET
     detector = FMDiscriminator(TUNE_OFFSET - tune_hz * settings.rtl_ppm * 1e-6)
@@ -216,7 +270,11 @@ def _rtl_stream(settings, stopped, notify, *, synchronous):
                     detail = " · Synchronous USB" if synchronous else ""
                     notify(f"Listening on {settings.frequency_hz / 1e6:.6f} MHz · RTL-SDR {settings.rtl_serial}{detail}")
                     announced = True
-                yield detector.feed(data)
+                iq = rtl_iq_to_complex(np.frombuffer(data, np.uint8))
+                if monitor is not None:
+                    monitor.iq(iq)
+                    monitor.measure(lambda: f"RTL input {10*np.log10(max(np.mean(abs(iq)**2), 1e-12)):.1f} dBFS")
+                yield detector.feed_iq(iq)
         finally:
             finished.set()
             if process.poll() is None:
@@ -224,6 +282,94 @@ def _rtl_stream(settings, stopped, notify, *, synchronous):
             watchdog.join()
             process.wait()
             log_reader.join()
+
+
+def _pluto_pcm(settings, stopped, notify, monitor):
+    radio = open_pluto(settings.pluto_uri)
+    detector = FMDiscriminator(PLUTO_OFFSET, rate=PLUTO_RATE)
+    try:
+        radio.sample_rate = PLUTO_RATE
+        radio.rx_lo = settings.frequency_hz - PLUTO_OFFSET
+        radio.rx_rf_bandwidth = 600_000
+        radio.gain_control_mode_chan0 = "manual"
+        radio.rx_hardwaregain_chan0 = settings.pluto_rx_gain
+        radio.rx_buffer_size = 120_000
+        rssi = radio._ctrl.find_channel("voltage0", False).attrs.get("rssi")
+        notify(f"Listening on {settings.frequency_hz / 1e6:.6f} MHz · Pluto")
+        while not stopped():
+            iq = np.asarray(radio.rx(), dtype=np.complex64) / 2048
+            if monitor is not None:
+                monitor.iq(iq)
+                monitor.measure(lambda: f"Pluto RSSI {rssi.value}" if rssi else "RSSI unavailable")
+            yield detector.feed_iq(iq)
+    finally:
+        radio.rx_destroy_buffer()
+
+
+def _pluto_tx(chunks, settings, aborted, notify):
+    """Stream narrowband FM with continuous phase and fixed-size, noncyclic DMA buffers."""
+    radio = open_pluto(settings.pluto_uri)
+    block = 800  # 100 ms of 8 kHz discriminator PCM
+    interpolate = StreamResampler(PLUTO_RATE // 8000, 1)
+    phase = 0.
+    count = 0
+    pending = bytearray()
+    zeros = np.zeros(block * PLUTO_RATE // 8000, np.complex64)
+    power = radio._ctrl.find_channel("altvoltage1", True).attrs["powerdown"]
+
+    def send(pcm):
+        nonlocal phase
+        audio = interpolate(np.frombuffer(pcm, np.int8).astype(np.float32) / 128)
+        steps = (2 * np.pi / PLUTO_RATE) * (PLUTO_OFFSET + 2600 * np.clip(audio, -1, 1))
+        angles = phase + np.cumsum(steps)
+        phase = angles[-1] % (2 * np.pi)
+        radio.tx((8192 * np.exp(1j * angles)).astype(np.complex64))
+
+    try:
+        power.value = "1"
+        radio.tx_hardwaregain_chan0 = -89.75
+        radio.sample_rate = PLUTO_RATE
+        radio.tx_lo = settings.frequency_hz + settings.pluto_tx_correction - PLUTO_OFFSET
+        radio.tx_rf_bandwidth = 600_000
+        radio.tx_cyclic_buffer = False
+        radio.disable_dds()
+        radio.tx(zeros)
+        # Seed the FIR history so every write has exactly one DMA block.
+        interpolate(np.zeros(interpolate.pad))
+        for chunk in chunks:
+            if aborted():
+                return count
+            pending.extend(chunk)
+            while len(pending) >= block:
+                if aborted():
+                    return count
+                if not count:
+                    radio.tx_hardwaregain_chan0 = settings.pluto_tx_gain
+                    power.value = "0"
+                    notify("Transmitting on Pluto")
+                send(bytes(pending[:block]))
+                del pending[:block]
+                count += block
+        if not aborted() and (count or pending):
+            if not count:
+                radio.tx_hardwaregain_chan0 = settings.pluto_tx_gain
+                power.value = "0"
+                notify("Transmitting on Pluto")
+            count += len(pending)
+            # Flush the FIR tail as well as the final partial PCM block.
+            pending.extend(bytes(interpolate.pad))
+            pending.extend(bytes(-len(pending) % block))
+            for start in range(0, len(pending), block):
+                if aborted():
+                    return count
+                send(bytes(pending[start:start + block]))
+            for _ in range(4):
+                if aborted():
+                    break
+                radio.tx(zeros)
+        return count
+    finally:
+        stop_pluto_tx(radio)
 
 
 @contextmanager
@@ -300,11 +446,74 @@ def _id_pcm(call):
     return np.rint(envelope * tone * 42).astype(np.int8).tobytes() + bytes(800)
 
 
+def _over_budget(callsign):
+    station_id = _id_pcm(callsign) if callsign else b""
+    seconds = min(MAX_SPEECH_SECONDS, 38 - 2 * len(station_id) / 8000)
+    if seconds < 5:
+        raise ValueError("Use a shorter call sign for automatic Morse identification.")
+    return station_id, seconds
+
+
+class KeyerMediaError(ValueError):
+    """The selected local file could not be prepared for transmission."""
+
+
+def _decode_keyer_file(path, pcm, aborted):
+    """Validate the entire audio track before opening the transmitter."""
+    if not path.is_file():
+        raise KeyerMediaError(f"File unavailable: {path}")
+    with tempfile.TemporaryFile() as errors:
+        with subprocess.Popen(
+            [ffmpeg_executable(), "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+             "-i", str(path.resolve()), "-map", "0:a:0", "-vn", "-af", "aresample=rematrix_maxval=1",
+             "-ac", "1", "-ar", str(VOICE_RATE),
+             "-f", "f32le", "pipe:1"], stdout=pcm, stderr=errors,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as decoder:
+            try:
+                while not aborted():
+                    try:
+                        decoder.wait(timeout=.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if decoder.poll() is None:
+                    decoder.kill()
+                    decoder.wait()
+            if aborted():
+                return 0
+            if decoder.returncode:
+                errors.seek(0)
+                detail = errors.read(2048).decode(errors="replace").strip()
+                raise KeyerMediaError(f"Cannot read an audio track from {path.name}. {detail}".rstrip())
+    size = pcm.seek(0, 2)
+    pcm.seek(0)
+    if not size:
+        raise KeyerMediaError(f"The audio track in {path.name} is empty.")
+    return size // 4
+
+
+def _file_samples(pcm, count, aborted):
+    while count and not aborted():
+        audio = np.frombuffer(pcm.read(min(count, 9600) * 4), dtype="<f4")
+        if not len(audio):
+            raise KeyerMediaError("The prepared audio ended early.")
+        count -= len(audio)
+        yield audio
+
+
 class Station:
     def __init__(self):
         self._models = {}
+        self._model_lock = Lock()
+        self.monitor = None
 
     def _mode(self, settings, encode):
+        with self._model_lock:
+            return self._load_mode(settings, encode)
+
+    def _load_mode(self, settings, encode):
         # Only active models are cached so switching runtime or bundle frees device resources.
         key = (settings.mode, str(Path(settings.model_dir).resolve()), settings.compute)
         if key not in self._models:
@@ -323,9 +532,9 @@ class Station:
         mode = self._mode(settings, False)
         return mode.provider
 
-    def _receive(self, settings, mode, chunks, report, *, bypass=False):
+    def _receive(self, settings, mode, chunks, report, *, bypass=False, on_burst_end=None):
         if settings.mode == "rade":
-            yield from mode.receive(chunks, report)
+            yield from mode.receive(chunks, report, on_burst_end=on_burst_end)
         else:
             mode.reset()
             mmse = settings.rx_source == "dm32" and settings.dm32_pilot_mmse and not bypass
@@ -344,7 +553,7 @@ class Station:
                         last = now
                     yield chunk
 
-            yield from decode_stream(mode, tracked(), receiver, voice_eq=True)
+            yield from decode_stream(mode, tracked(), receiver, voice_eq=True, on_burst_end=on_burst_end)
 
     def listen(self, settings, stopped, notify, report, *, pcm=None, playback=None):
         mode = self._mode(settings, False)
@@ -363,13 +572,26 @@ class Station:
 
         def source(done):
             if dm32:
-                return _dm32_pcm(settings, done, notify, set_bypass=set_bypass)
-            return _rtl_pcm(settings, done, notify)
+                return _dm32_pcm(settings, done, notify, set_bypass=set_bypass, monitor=self.monitor)
+            if settings.rx_source == "pluto":
+                return _pluto_pcm(settings, done, notify, self.monitor)
+            return _rtl_pcm(settings, done, notify, self.monitor)
 
         # A speaker may block for several device periods. Leave cable reads
         # and decode paced by the radio and keep playback on its own clock.
-        out = AudioPlaybackStream(VOICE_RATE, settings.speaker, startup_buffer_s=.2,
-                                  player=_play_chunk_stream_direct)
+        underflows = 0
+
+        def device_underflow():
+            nonlocal underflows
+            underflows += 1
+
+        out = AudioPlaybackStream(VOICE_RATE, settings.speaker, startup_buffer_s=.2, rebuffer_on_gap=True,
+                                  player=partial(_play_chunk_stream_direct, on_underflow=device_underflow))
+
+        def report_audio(text):
+            health = out.health
+            report(f"{text}   ·   Speaker: {health['starvations']} starved, "
+                   f"{health['dropped_blocks']} dropped, {underflows} device underruns")
         try:
             with queued_pcm(source, stopped, notify, blocks=8 if dm32 else 24,
                             check_cleanup=dm32) as chunks:
@@ -385,9 +607,12 @@ class Station:
                 def checked():
                     for chunk in chunks:
                         out.check()
+                        if self.monitor is not None and not self.monitor.rf and chunk:
+                            self.monitor.ring.write(np.frombuffer(chunk, np.int8).astype(np.float32) / 128)
                         yield chunk
 
-                for audio in self._receive(settings, mode, checked(), report, bypass=bypass):
+                for audio in self._receive(settings, mode, checked(), report_audio, bypass=bypass,
+                                           on_burst_end=out.end_burst):
                     if stopped():
                         break
                     if not out.write(audio):
@@ -397,22 +622,56 @@ class Station:
         finally:
             out.close(drain=not stopped())
 
+    def transmit_file(self, settings, path, aborted, notify):
+        if aborted():
+            return 0
+        path = Path(path)
+        _, seconds = _over_budget(settings.callsign)
+        limit = int(seconds * VOICE_RATE)
+        if settings.mode == "kvae":
+            limit -= limit % GROUP
+        notify(f"Reading audio · {path.name}")
+        sent = 0
+        with tempfile.TemporaryFile() as pcm:
+            try:
+                samples = _decode_keyer_file(path, pcm, aborted)
+            except (OSError, RuntimeError) as exc:
+                raise KeyerMediaError(f"Could not prepare {path.name}. {exc}") from exc
+            if not samples:
+                return 0
+            if settings.tx_source == "pluto":
+                limit = samples
+            overs = (samples + limit - 1) // limit
+            for index in range(overs):
+                if aborted():
+                    break
+                blocks = _file_samples(pcm, min(limit, samples - index * limit), aborted)
+
+                def report(message):
+                    progress = f" · {index + 1}/{overs}" if overs > 1 else ""
+                    notify(f"{message} · {path.name}{progress}")
+
+                sent += self.transmit(settings, lambda: False, aborted, report, speech=blocks)
+        return sent
+
     def transmit(self, settings, released, aborted, notify, *, speech=None):
-        if not 0 < settings.frequency_hz <= 1_000_000_000:
+        maximum = 6_000_000_000 if settings.tx_source == "pluto" else 1_000_000_000
+        if not 0 < settings.frequency_hz <= maximum:
             raise ValueError("Enter the exact wide FM simplex frequency in MHz.")
-        station_id = _id_pcm(settings.callsign) if settings.callsign else b""
-        max_seconds = min(MAX_SPEECH_SECONDS, 38 - 2 * len(station_id) / 8000)
-        if max_seconds < 5:
-            raise ValueError("Use a shorter call sign for automatic Morse identification.")
-        with open_cable(settings.port) as cable:
-            if not cable.tx_ram_supported():
+        station_id, max_seconds = _over_budget(settings.callsign)
+        pluto = settings.tx_source == "pluto"
+        with (nullcontext() if pluto else open_cable(settings.port)) as cable:
+            if cable is not None and not cable.tx_ram_supported():
                 raise OSError("Install the RadioFoundry BBFM TX RAM firmware before transmitting.")
             if aborted() or released():
                 return 0
+            if cable is not None:
+                cable.tune(settings.frequency_hz, transmit=True)
             mode = self._mode(settings, True)
             if aborted() or released():
                 return 0
-            notify(f"Buffering microphone · {mode.provider}")
+            source_name = "microphone" if speech is None else "audio"
+            notify(f"Buffering {source_name} · {mode.provider}")
             if speech is None:
                 speech = _microphone(settings, lambda: released() or aborted(), max_seconds)
 
@@ -440,6 +699,8 @@ class Station:
                 first = next(queue, None)
                 if first is None or aborted():
                     return 0
+                if pluto:
+                    return _pluto_tx(chain((first,), queue), settings, aborted, notify)
                 with cable.session(tx_peak=settings.tx_peak, auto_hz=settings.frequency_hz, duration_ms=40000, wait=3):
                     notify("Transmitting on DM32")
                     return cable.send(chain((first,), queue), stopped=aborted)

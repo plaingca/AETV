@@ -132,7 +132,7 @@ class RadeMode:
             tail = resample(np.zeros(2 * tx.nin))
             yield np.rint(np.clip(.5 * tail, -1, 1) * 127).astype(np.int8).tobytes()
 
-    def receive(self, chunks, report):
+    def receive(self, chunks, report, *, on_burst_end=None):
         rx = self.modem_type(Rs=2400, Fs=9600, fcentreHz=0)
         resample = StreamResampler(6, 5)
         audio_up = StreamResampler(3, 1)
@@ -146,6 +146,8 @@ class RadeMode:
                 self._reset_network()
                 for chunk in chunks:
                     if chunk is None:
+                        if acquired and on_burst_end is not None:
+                            on_burst_end()
                         rx = self.modem_type(Rs=2400, Fs=9600, fcentreHz=0)
                         resample = StreamResampler(6, 5)
                         pending = np.empty(0, np.complex64)
@@ -167,6 +169,8 @@ class RadeMode:
                         pending = pending[count:]
                         if rx.state != "sync":
                             if acquired:
+                                if on_burst_end is not None:
+                                    on_burst_end()
                                 self._reset_network()
                                 if fargan:
                                     self.lib.station_free_synthesizer(fargan)

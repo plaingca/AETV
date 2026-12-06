@@ -166,13 +166,14 @@ def stop_pluto_tx(radio):
 class IQPreview:
     """A bounded, thread-safe raw-IQ window for the RF waterfall."""
 
-    def __init__(self, fs, frequency_hz, mode):
+    def __init__(self, fs, frequency_hz, mode=None, *, bandwidth_hz=None, lo_hz=None):
         self.fs = fs
         self.frequency_hz = frequency_hz
-        self.lo_hz = frequency_hz + 100000
-        self.bandwidth_hz = mode.geometry.tx_bandpass[1] - mode.geometry.tx_bandpass[0]
+        self.lo_hz = frequency_hz + 100000 if lo_hz is None else lo_hz
+        self.bandwidth_hz = (mode.geometry.tx_bandpass[1] - mode.geometry.tx_bandpass[0]
+                             if bandwidth_hz is None else bandwidth_hz)
         self.display_span_hz = 96_000
-        if mode.name == "Q250":
+        if mode is not None and mode.name == "Q250":
             self.bandwidth_hz = 250_000
             # Include both channel edges at either end of the AFC range.
             self.display_span_hz = 500_000

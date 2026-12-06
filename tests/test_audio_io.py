@@ -190,6 +190,39 @@ def test_stereo_iq_transmit_receive_loopback_reconstructs_mono():
         assert np.max(np.abs(aligned - source)) < 0.001
 
 
+def test_bursts_prime_again_after_idle_and_report_only_in_over_starvation():
+    # Clock the speaker in samples. The second over's second block is 60 ms late.
+    out = audio_io.AudioPlaybackStream(1000, startup_buffer_s=.2, rebuffer_on_gap=True,
+                                       player=lambda *_args, **_kwargs: None)
+    arrivals = iter([(0, 1), (200, 2), (400, 3), (1400, 4), (1660, 5), (1800, 6)])
+    due = next(arrivals)
+    rendered = []
+    now = 0
+    chunks = out._chunks()
+    while now < 2400:
+        while due and now >= due[0]:
+            value = due[1]
+            assert out.write(np.full(200, value, np.float32))
+            if value in (3, 6):
+                out.end_burst()
+            due = next(arrivals, None)
+        audio = next(chunks)
+        rendered.append(audio)
+        now += len(audio)
+    actual = np.concatenate(rendered)
+    for start in (1, 4):
+        offset = np.flatnonzero(actual == start)[0]
+        np.testing.assert_array_equal(actual[offset:offset + 600], np.repeat(np.arange(start, start + 3), 200))
+    assert out.health["starvations"] == 0
+    out.write(np.ones(200))
+    while not next(chunks).any():
+        pass
+    for _ in range(3):
+        assert not next(chunks).any()
+    assert out.health["starvations"] == 1
+    out.close(drain=False)
+
+
 def test_default_output_uses_native_device_rate(monkeypatch):
     opened = {}
 

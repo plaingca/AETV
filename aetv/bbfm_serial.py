@@ -12,6 +12,7 @@ from threading import Event, Thread
 import time
 
 COMMAND = 0x25
+GET_VIEW, RADIO, VFO_SET = 0x09, 0x0a, 5
 BLOCK = 800
 CAPACITY = 2048
 INFO, OPEN_RX, OPEN_TX, STATUS, READ, WRITE, STOP, CHECK_WRITE, CHECK_READ, OPEN_SCALED, SCALED_INFO = range(11)
@@ -154,11 +155,10 @@ class Cable:
             raise OSError("incomplete radio reply")
         return data
 
-    def request(self, op, data=b""):
+    def _exchange(self, command, payload):
         seq = self.sequence
         self.sequence = (seq + 1) & 255
-        payload = bytes([op]) + data
-        body = struct.pack("<BBH", COMMAND, seq, len(payload)) + payload
+        body = struct.pack("<BBH", command, seq, len(payload)) + payload
         wire = b"\xa5\x5a" + body + _crc(body)
         if self.port.write(wire) != len(wire):
             raise OSError("short radio write")
@@ -168,11 +168,15 @@ class Cable:
                 raise OSError("programming cable echo mismatch")
             head = self._read(6)
         sof, cmd, echo, length = struct.unpack("<2sBBH", head)
-        if (sof, cmd, echo) != (b"\xa5\x5a", COMMAND | 0x80, seq) or not 1 <= length <= 1024:
+        if (sof, cmd, echo) != (b"\xa5\x5a", command | 0x80, seq) or not 1 <= length <= 1024:
             raise OSError("invalid radio reply header")
         answer = self._read(length)
         if self._read(2) != _crc(head[2:] + answer):
             raise OSError("invalid radio reply CRC")
+        return answer
+
+    def request(self, op, data=b""):
+        answer = self._exchange(COMMAND, bytes([op]) + data)
         if answer[0] == 3 and op in (WRITE, FINISH_WRITE):
             return None
         if answer[0]:
@@ -180,6 +184,42 @@ class Cable:
                 raise OSError("Invalid DM32 RX filter bypass error reply")
             raise StatusError(op, answer[0])
         return answer[1:]
+
+    def _core_view(self):
+        # GET_VIEW section zero returns a status byte, uptime, next section, and key=value lines.
+        reply = self._exchange(GET_VIEW, b"\x00")
+        if reply[0] or len(reply) < 6:
+            raise OSError("Cannot read the DM32 operating frequency")
+        lines = reply[6:].decode("ascii", errors="replace").splitlines()
+        fields = dict(line.split("=", 1) for line in lines if "=" in line)
+        if not fields.get("rx_hz", "").isdigit() or not fields.get("tx_hz", "").isdigit():
+            raise OSError("DM32 frequency readback is incomplete")
+        return fields
+
+    def tune(self, hz, *, transmit=False):
+        if not 0 < hz <= 1_000_000_000:
+            raise ValueError("Enter a valid DM32 frequency in MHz.")
+        target = str(hz)
+        view = self._core_view()
+        if view["rx_hz"] != target:
+            ack = self._exchange(RADIO, struct.pack("<BI", VFO_SET, hz))
+            if ack != b"\x00":
+                raise OSError(f"DM32 refused to tune to {hz / 1e6:g} MHz")
+            # The radio task applies VFO_SET asynchronously, after acknowledging the request.
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                view = self._core_view()
+                if view["rx_hz"] == target:
+                    break
+                time.sleep(.025)
+            else:
+                raise OSError(f"DM32 did not tune to {hz / 1e6:g} MHz (read back {view['rx_hz']} Hz)")
+        if transmit and view["tx_hz"] != target:
+            raise OSError(f"DM32 TX is {view['tx_hz']} Hz. Select simplex for {hz / 1e6:g} MHz.")
+
+    def rssi_label(self):
+        value = self._core_view().get("rssi_dbm")
+        return f"RSSI {value} dBm" if value is not None else "RSSI unavailable"
 
     def status(self):
         return struct.unpack("<BHH", self.request(STATUS))
