@@ -217,6 +217,10 @@ class Cable:
         if transmit and view["tx_hz"] != target:
             raise OSError(f"DM32 TX is {view['tx_hz']} Hz. Select simplex for {hz / 1e6:g} MHz.")
 
+    def rssi_label(self):
+        value = self._core_view().get("rssi_dbm")
+        return f"RSSI {value} dBm" if value is not None else "RSSI unavailable"
+
     def status(self):
         return struct.unpack("<BHH", self.request(STATUS))
 

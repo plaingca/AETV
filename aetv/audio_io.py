@@ -483,6 +483,7 @@ def _play_chunk_stream_direct(
     should_stop=None,
     on_chunk=None,
     channels: int = 1,
+    on_underflow=None,
 ) -> bool:
     if channels not in {1, 2}:
         raise ValueError("output channels must be 1 or 2")
@@ -508,8 +509,8 @@ def _play_chunk_stream_direct(
                         for channel, resampler in enumerate(resamplers)
                     ]
                 ).astype(np.float32)
-            if samples.size:
-                stream.write(samples)
+            if samples.size and stream.write(samples) and on_underflow is not None:
+                on_underflow()
             if on_chunk is not None:
                 on_chunk(index + 1)
     return not (should_stop is not None and should_stop())
@@ -753,18 +754,20 @@ class AudioPlaybackStream:
     """A persistent output for received program audio."""
 
     def __init__(self, rate: int, device: str | int | None = None, *, channels: int = 1,
-                 startup_buffer_s: float = 0.0, player=None):
+                 startup_buffer_s: float = 0.0, player=None, rebuffer_on_gap=False):
         self._player = player if player is not None else play_chunk_stream
         self._rate = int(rate)
         if channels not in {1, 2}:
             raise ValueError("output channels must be 1 or 2")
         self._channels = channels
         self._startup_buffer_samples = max(0, round(startup_buffer_s * self._rate))
+        self._rebuffer_on_gap = rebuffer_on_gap
+        self._burst = 0
         self._device = device
         self._queue: queue.Queue = queue.Queue(maxsize=20)
         self._lock = threading.Lock()
         self._queued_samples = 0
-        self.health = dict(queue_high_water_samples=0, dropped_blocks=0, idle_samples=0)
+        self.health = dict(queue_high_water_samples=0, dropped_blocks=0, idle_samples=0, starvations=0)
         self._stop = threading.Event()
         self._sentinel = object()
         self._error: Exception | None = None
@@ -777,10 +780,16 @@ class AudioPlaybackStream:
 
     def _chunks(self):
         startup = self._startup_buffer_samples
+        playing = None
         while not self._stop.is_set():
             try:
                 item = self._queue.get_nowait()
             except queue.Empty:
+                if self._rebuffer_on_gap and playing is not None:
+                    if playing == self._burst:
+                        self.health["starvations"] += 1
+                    playing = None
+                    startup = self._startup_buffer_samples
                 # Keep the endpoint clock running between decoded GOPs and
                 # during RF fades. Starving the blocking device stream made
                 # ALSA/Pulse repeatedly restart with seconds of extra delay.
@@ -790,7 +799,7 @@ class AudioPlaybackStream:
                 continue
             if item is self._sentinel:
                 return
-            samples, on_start = item
+            samples, on_start, playing = item
             # Start the program behind the live decoder so ordinary arrival
             # jitter does not insert silence at one-second word boundaries.
             while startup and not self._stop.is_set():
@@ -821,6 +830,10 @@ class AudioPlaybackStream:
         if self._error is not None:
             raise self._error
 
+    def end_burst(self) -> None:
+        """Subsequent endpoint silence is expected until the next over."""
+        self._burst += 1
+
     def write(self, audio: np.ndarray, *, on_start=None) -> bool:
         self.check()
         if self._stop.is_set():
@@ -834,7 +847,7 @@ class AudioPlaybackStream:
                     self.health["dropped_blocks"] += 1
                     return False
                 try:
-                    self._queue.put_nowait((samples.copy(), on_start))
+                    self._queue.put_nowait((samples.copy(), on_start, self._burst))
                 except queue.Full:
                     self.health["dropped_blocks"] += 1
                     return False

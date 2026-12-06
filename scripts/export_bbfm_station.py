@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn.utils import parametrize
 
 from aetv.bbfm import LATENT_DIM, LATENT_FRAMES
-from aetv.bbfm_inference import _digest
+from aetv.bbfm_inference import _digest, normalize_decoder_padding
 from aetv.bbfm_stream import GROUP
 from aetv.bbfm_refine import load_refiner
 from aetv.bbfm_audio import KVAE_REPO, MonoKVAE
@@ -47,6 +47,10 @@ def export(folder, name, model, inputs, names, output):
     with torch.no_grad():
         torch.onnx.export(model.eval(), inputs, str(path), input_names=names, output_names=[output],
                           opset_version=17, dynamo=False)
+    if name == "decoder":
+        graph = onnx.load(path)
+        if normalize_decoder_padding(graph):
+            onnx.save(graph, path)
     onnx.checker.check_model(str(path))
     return {path.name: _digest(path)}
 

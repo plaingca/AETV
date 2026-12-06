@@ -1,7 +1,7 @@
 # AETV BBFM Station
 
-A half-duplex speech station for Windows and Linux. Send and receive with one
-Baofeng DM-32UV and its programming cable, or listen from a separate RTL-SDR.
+A speech station for Windows and Linux. Receive on a Baofeng DM-32UV, PlutoSDR
+or RTL-SDR, and transmit with the DM32 programming cable or PlutoSDR.
 The receiver runs on the computer and plays speech on its selected output device.
 
 ## Set up the radio
@@ -18,16 +18,17 @@ station TX. For RTL-SDR receive alone, the DM32 setup is optional.
 
 ## Install the station
 
-Get the appropriate operator kit and the `kvae-bbfm-onnx.zip` bundle from the
-preview release. Extract the kit, then extract the model bundle inside the kit folder.
+Download the operator kit for your platform from the BBFM Station preview release.
 
-- **Windows x64** requires 64-bit Python 3.12 with the Python Launcher.
-  Run **Install-BBFM.cmd** once, then open **Start-BBFM.cmd**. This installs
-  ONNX Runtime DirectML in the station's local environment. For RTL-SDR, the
-  kit includes the receive utility. Install WinUSB on the RTL-SDR interface
+- **Windows x64**. Use **Extract All**, then open **BBFM-Station.exe** or
+  **Start-BBFM.cmd**. Keep the extracted folder together. Python, DirectML,
+  FFmpeg, both speech models and the RADE CPU runtime are included. The older
+  **Install-BBFM.cmd** shortcut opens the app, and **Install-RADE.cmd** opens
+  it in RADE mode. Install WinUSB on the RTL-SDR interface
   following AETV's [Windows driver instructions](sdr-portable-setup.md). The DM32's
   programming cable uses its normal serial driver and appears as a COM port.
 - **Linux x64** requires Python 3.10 or newer, its venv module, and PortAudio.
+  Extract the Linux kit, then extract `kvae-bbfm-onnx.zip` inside its folder.
   On Debian or Ubuntu install `python3-venv libportaudio2 libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0`.
   For RTL-SDR receive add `rtl-sdr`. Open a terminal in the kit folder and
   run `bash install-bbfm.sh --cuda` for NVIDIA CUDA, or
@@ -35,9 +36,8 @@ preview release. Extract the kit, then extract the model bundle inside the kit f
   Give your user access to the serial port through the distribution's serial
   access group. If the CH340 device appears in USB listings and has no
   `/dev/ttyUSB*` port, check the kernel log for an existing USB driver claim.
-- **Optional RADE mode** uses `rade-lmr60-<platform>-x64.zip` from the same
-  release. Extract it and run **Install-RADE.cmd** or
-  `bash install-rade.sh` once. Select **RADE BBFM · LMR60** on the Station
+- **Optional RADE mode on Linux** uses `rade-lmr60-linux-x64.zip` from the same
+  release. Extract it and run `bash install-rade.sh` once. Select **RADE BBFM · LMR60** on the Station
   tab, then select its extracted model folder in Setup.
 
 In **Setup**, verify the detected model folder or browse to it, then press **Test inference**.
@@ -54,15 +54,36 @@ model. Both ends must use the same over-the-air mode.
    when needed, and verifies the frequency before opening the stream. TX
    also requires the handheld's transmit frequency to match. For RTL-SDR,
    enter the dongle's index or serial.
-2. Choose **Start listening**. Decoded speech plays on the selected speakers.
-3. Enter the radio's exact simplex frequency and select its programming cable
-   to transmit. Choose **Start talking**, speak after the buffering status
-   appears, then choose **Finish over**. The station drains the buffered speech
-   and resumes listening if it was receiving before the over. The radio
-   automatically releases PTT at the end of the over or host timeout.
-4. Use **Stop** to abort a session. A call sign in Setup adds Morse identification
+2. Choose **Start listening**. The DM32 waterfall shows its 0–4 kHz FM
+   discriminator signal. Pluto and RTL-SDR show a 96 kHz RF span around the
+   selected channel before FM demodulation. The DM32 reports RSSI in dBm,
+   Pluto displays the transceiver's RSSI reading, and RTL-SDR shows input
+   level in dBFS. Decoded speech plays on the selected speakers.
+3. Select **Transmit with** and leave the TX frequency blank to follow RX, or
+   enter a separate TX frequency. Hold **Hold to talk** or the space bar on the
+   Station tab, speak when the microphone is ready, and release to finish.
+   A shared DM32 or Pluto switches back to RX after the buffered over drains.
+   With separate radios the receiver, waterfall and decoder continue running
+   throughout the over. **Setup → Latched PTT** also supports click-to-toggle.
+   Pluto uses the URI and independent RX/TX gains in Setup. Its optional TX
+   correction in Hz is added to the requested carrier. On Linux install the
+   system libiio runtime for Pluto. The Windows kit includes the DLLs.
+4. In **Voice keyer**, use **Choose file…** to select a recording, then **Send file**
+   to transmit it once. Video files supply their first audio track. The station
+   checks the track before transmitting. Pluto plays a recording in one continuous
+   transmission. The DM32 uses consecutive short overs to fit its firmware timer.
+   **Cancel file** ends playback and returns a shared
+   radio to listening if it was listening before. An independent receiver keeps
+   running throughout. The selected file is remembered for the next session.
+5. Use **Stop** to abort a session. A call sign in Setup adds Morse identification
    before and after an over. The DM32 TX peak and RTL tuner gain can be adjusted
    in Setup.
+
+The receive statistics show erased modem frames and input gaps alongside three
+speaker counters. **Starved** counts times the playback queue ran dry during an
+over, **dropped** counts decoded blocks rejected by a full queue, and **device
+underruns** counts underflows reported by the output driver. The station buffers
+200 ms again after idle or a playback starvation.
 
 The **KVAE-Audio** mode uses AETV spectral-tight framing at 4,800 real symbols/s.
 The **RADE** option uses the upstream LMR60 checkpoint, LPCNet features, FARGAN
@@ -105,7 +126,9 @@ on one physical DM32. A six-second passive capture delivered 47,200 samples
 with no discontinuities and returned the radio to idle. An RTX 4090 decoded all 750 frames from the saved 30-second
 DM32-to-RTL OTA capture with the station's I/Q and ONNX receiver. The RX RAM route
 has not yet had a passband sweep or a two-handheld over-the-air test. Windows
-DirectML performance requires testing on a Windows machine with a compatible GPU.
+DirectML runs the KVAE encoder, decoder and refiner with the original model
+bundle. The station adapts the decoder's transposed-convolution padding when
+loading older exports on Windows.
 
 Developers can install the station from this branch with `pip install -e '.[station]'`
 plus one ONNX Runtime package, then run `aetv-bbfm-station`. Use

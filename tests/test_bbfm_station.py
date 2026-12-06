@@ -1,7 +1,9 @@
 from collections import deque
 from itertools import chain
 import struct
+import subprocess
 from threading import Event
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,6 +13,136 @@ from aetv import bbfm_serial as wire
 from aetv import bbfm_station as station
 from aetv.bbfm_inference import select_provider
 from aetv.bbfm_station import FMDiscriminator, IQ_RATE, TUNE_OFFSET
+from aetv.ffmpeg import ffmpeg_executable
+
+
+@pytest.mark.parametrize("media", ["recording.wav", "voice keyer.mp4"])
+def test_keyer_reads_audio_from_media(monkeypatch, tmp_path, media):
+    path = tmp_path / media
+    inputs = ["-f", "lavfi", "-i", "sine=frequency=440:duration=0.5:sample_rate=22050"]
+    if path.suffix == ".mp4":
+        inputs += ["-f", "lavfi", "-i", "color=s=16x16:d=0.5", "-c:v", "mpeg4", "-c:a", "alac"]
+    subprocess.run([ffmpeg_executable(), "-loglevel", "error", *inputs, "-ac", "2", str(path)], check=True)
+    bench = station.Station()
+    settings = station.StationSettings("", frequency_hz=432750000, tx_source="pluto")
+    def capture(active, released, aborted, notify, *, speech):
+        assert active is settings and not released() and not aborted()
+        audio = np.concatenate(list(speech))
+        assert audio.dtype == np.float32 and audio.shape == (24000,)
+        assert np.fft.rfftfreq(len(audio), 1 / 48000)[abs(np.fft.rfft(audio)).argmax()] == 440
+        return 4000
+    monkeypatch.setattr(bench, "transmit", capture)
+    assert bench.transmit_file(settings, path, lambda: False, lambda _: None) == 4000
+
+
+@pytest.mark.parametrize("route,cancel", [("dm32", False), ("dm32", True), ("pluto", False)])
+def test_keyer_preserves_sample_order_across_overs(monkeypatch, tmp_path, route, cancel):
+    from scipy.io import wavfile
+    path = tmp_path / "long.wav"
+    expected = np.random.default_rng(492).uniform(-.2, .2, 31 * station.VOICE_RATE).astype(np.float32)
+    wavfile.write(path, station.VOICE_RATE, expected)
+    overs = []
+    cancelled = Event()
+    bench = station.Station()
+    def capture(settings, released, aborted, notify, *, speech):
+        overs.append(np.concatenate(list(speech)))
+        if cancel:
+            cancelled.set()
+        return len(overs[-1]) // 6
+    monkeypatch.setattr(bench, "transmit", capture)
+    bench.transmit_file(station.StationSettings("", tx_source=route), path, cancelled.is_set, lambda _: None)
+    assert len(overs) == (2 if route == "dm32" and not cancel else 1)
+    if route == "dm32":
+        assert all(len(over) <= station.MAX_SPEECH_SECONDS * station.VOICE_RATE for over in overs)
+    actual = np.concatenate(overs)
+    np.testing.assert_equal(actual, expected[:len(actual)] if cancel else expected)
+
+
+@pytest.mark.parametrize("kind", ["missing", "corrupt", "video-only"])
+def test_keyer_rejects_unusable_media_before_tx(monkeypatch, tmp_path, kind):
+    path = tmp_path / "clip.mp4"
+    if kind == "corrupt":
+        path.write_bytes(b"invalid")
+    elif kind == "video-only":
+        subprocess.run([ffmpeg_executable(), "-loglevel", "error", "-f", "lavfi", "-i", "color=s=16x16:d=0.1",
+                        "-an", "-c:v", "mpeg4", str(path)], check=True)
+    bench = station.Station()
+    monkeypatch.setattr(bench, "transmit", lambda *_args, **_kwargs: pytest.fail("unexpected TX"))
+    with pytest.raises(station.KeyerMediaError, match="clip.mp4"):
+        bench.transmit_file(station.StationSettings(""), path, lambda: False, lambda _: None)
+
+
+def test_cancelling_during_file_preparation_reaps_decoder_without_tx(monkeypatch, tmp_path):
+    from scipy.io import wavfile
+    path = tmp_path / "announcement.wav"
+    wavfile.write(path, 48000, np.zeros(48000, np.float32))
+    cancelled = Event()
+    processes = []
+    popen = subprocess.Popen
+
+    def start_decoder(command, **options):
+        # Real-time input keeps the child alive until the preparation is cancelled.
+        child = popen([command[0], "-re", *command[1:]], **options)
+        processes.append(child)
+        cancelled.set()
+        return child
+
+    binary = ffmpeg_executable()
+    monkeypatch.setattr(station, "ffmpeg_executable", lambda: binary)
+    monkeypatch.setattr(station.subprocess, "Popen", start_decoder)
+    bench = station.Station()
+    monkeypatch.setattr(bench, "transmit", lambda *_args, **_kwargs: pytest.fail("unexpected TX"))
+    assert bench.transmit_file(station.StationSettings(""), path, cancelled.is_set, lambda _: None) == 0
+    assert len(processes) == 1 and processes[0].poll() is not None
+
+
+def test_pluto_tx_fm_roundtrip_and_powerdown(monkeypatch):
+    power = SimpleNamespace(value="1")
+    sent = []
+
+    class Radio:
+        _ctrl = SimpleNamespace(find_channel=lambda *args: SimpleNamespace(attrs={"powerdown": power}))
+
+        def tx(self, block):
+            assert len(block) == 240000
+            if power.value == "0":
+                sent.append(block)
+
+        def disable_dds(self):
+            pass
+
+        def tx_destroy_buffer(self):
+            self.closed = True
+
+    radio = Radio()
+    monkeypatch.setattr(station, "open_pluto", lambda _: radio)
+    settings = station.StationSettings("", frequency_hz=432750000, tx_source="pluto", pluto_tx_correction=6000)
+    t = np.arange(2823)
+    pcm = np.rint(76 * np.sin(2 * np.pi * t * 575 / 8000)).astype(np.int8)
+    chunks = (part.tobytes() for part in np.array_split(pcm, 13))
+    assert station._pluto_tx(chunks, settings, lambda: False, lambda _: None) == len(pcm)
+    assert radio.tx_lo == 432656000 and radio.tx_cyclic_buffer is False
+    assert power.value == "1" and radio.closed and radio.tx_hardwaregain_chan0 == -89.75
+    rx = FMDiscriminator(station.PLUTO_OFFSET, fullscale_hz=2600, rate=station.PLUTO_RATE)
+    audio = np.frombuffer(b"".join(rx.feed_iq(block / 2048) for block in sent[:4]), np.int8)
+    # The FIRs add fixed delay; phase and amplitude must survive every DMA boundary.
+    from scipy.signal import correlate, correlation_lags
+    lag = correlation_lags(len(audio), len(pcm))[np.argmax(correlate(audio.astype(float), pcm.astype(float)))]
+    assert 0 <= lag < 180
+    assert np.corrcoef(audio[lag + 100:lag + len(pcm) - 100], pcm[100:-100])[0, 1] > .99
+
+
+def test_pluto_failed_write_still_unkeys(monkeypatch):
+    power = SimpleNamespace(value="1")
+    def fail_when_keyed(_):
+        if power.value == "0":
+            raise OSError("USB lost")
+    radio = SimpleNamespace(_ctrl=SimpleNamespace(find_channel=lambda *_: SimpleNamespace(attrs={"powerdown": power})),
+                            tx=fail_when_keyed, disable_dds=lambda: None, tx_destroy_buffer=lambda: None)
+    monkeypatch.setattr(station, "open_pluto", lambda _: radio)
+    with pytest.raises(OSError, match="USB lost"):
+        station._pluto_tx([bytes(800)], station.StationSettings("", frequency_hz=440140000), lambda: False, lambda _: None)
+    assert power.value == "1" and radio.tx_hardwaregain_chan0 == -89.75
 
 
 def test_discriminator_recovers_modem_across_unaligned_usb_reads():
@@ -80,12 +212,47 @@ def test_provider_preference_and_explicit_failure():
         select_provider(ort, "cuda")
 
 
+def test_decoder_output_padding_preserves_samples_and_weights(tmp_path):
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    from aetv.bbfm_inference import normalize_decoder_padding, session_for
+    h = onnx.helper
+    weights = np.arange(20, dtype=np.float32).reshape(2, 1, 10) / 20
+    node = h.make_node("ConvTranspose", ["x", "w"], ["y"], pads=[3, 3], strides=[5], output_padding=[1])
+    graph = h.make_graph([node], "decoder", [h.make_tensor_value_info("x", 1, [1, 2, 7])],
+                         [h.make_tensor_value_info("y", 1, [1, 1, 35])], [onnx.numpy_helper.from_array(weights, "w")])
+    model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8)
+    path = tmp_path / "decoder.onnx"
+    onnx.save(model, path)
+    x = {"x": np.random.default_rng(9).normal(size=(1, 2, 7)).astype(np.float32)}
+    expected = session_for(ort, path, "CPUExecutionProvider").run(None, x)[0]
+    if "DmlExecutionProvider" in ort.get_available_providers():
+        dml = session_for(ort, path, "DmlExecutionProvider")
+        np.testing.assert_allclose(dml.run(None, x)[0], expected, atol=1e-5)
+    assert normalize_decoder_padding(model) and not normalize_decoder_padding(model)
+    onnx.save(model, path)
+    np.testing.assert_allclose(session_for(ort, path, "CPUExecutionProvider").run(None, x)[0], expected)
+
+
+def test_keyer_stereo_downmix_keeps_full_scale_in_range(monkeypatch, tmp_path):
+    from scipy.io import wavfile
+    path = tmp_path / "dual-mono.wav"
+    mono = (.95 * np.sin(np.arange(4800) * .05)).astype(np.float32)
+    wavfile.write(path, 48000, np.column_stack([mono, mono]))
+    bench = station.Station()
+    def capture(*args, speech):
+        np.testing.assert_allclose(np.concatenate(list(speech)), mono, atol=1e-6)
+        return len(mono)
+    monkeypatch.setattr(bench, "transmit", capture)
+    assert bench.transmit_file(station.StationSettings(""), path, lambda: False, lambda _: None) == len(mono)
+
+
 def test_rtl_transfer_stall_retries_in_sync_and_marks_discontinuity(monkeypatch):
     from aetv import bbfm_station as station
 
     routes = []
 
-    def stream(settings, stopped, notify, *, synchronous):
+    def stream(settings, stopped, notify, *, synchronous, monitor=None):
         routes.append(synchronous)
         if not synchronous:
             yield b"earlier samples"
@@ -176,12 +343,17 @@ def listen_on_cable(monkeypatch):
         def reset(self):
             pass
 
-        def receive(self, chunks, report):
+        def receive(self, chunks, report, *, on_burst_end=None):
             for _ in chunks:
                 pass
             return iter(())
 
     class Speaker:
+        health = dict(starvations=0, dropped_blocks=0)
+
+        def end_burst(self):
+            pass
+
         def __init__(self, *_args, **_kwargs):
             pass
 
@@ -198,7 +370,7 @@ def listen_on_cable(monkeypatch):
         monkeypatch.setattr(serial, "Serial", lambda *_args, **_kwargs: port)
         original = station.Station._receive
 
-        def decode(model, chunks, receiver, *, voice_eq):
+        def decode(model, chunks, receiver, *, voice_eq, on_burst_end=None):
             equalizers.append(receiver._pilot_equalizer)
             return model.receive(chunks, None)
 
@@ -209,8 +381,8 @@ def listen_on_cable(monkeypatch):
                     stop.set()
                 yield chunk
 
-        def tracked(self, settings, model, chunks, report, *, bypass=False):
-            yield from original(self, settings, model, observe(chunks), report, bypass=bypass)
+        def tracked(self, settings, model, chunks, report, **kwargs):
+            yield from original(self, settings, model, observe(chunks), report, **kwargs)
 
         def notify(message):
             messages.append(message)

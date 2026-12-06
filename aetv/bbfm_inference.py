@@ -1,9 +1,11 @@
 """Fixed-context KVAE inference using the station ONNX bundle."""
 
 import hashlib
+from contextlib import nullcontext
 from itertools import chain
 import json
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 
@@ -12,6 +14,28 @@ from .bbfm_stream import GROUP
 
 PROVIDERS = {"directml": "DmlExecutionProvider", "cuda": "CUDAExecutionProvider",
              "cpu": "CPUExecutionProvider"}
+_DML_LOCK = Lock()
+
+
+def normalize_decoder_padding(model):
+    """Express right-hand output padding as a smaller right crop of the same convolution."""
+    changed = False
+    for node in model.graph.node:
+        if node.domain or node.op_type != "ConvTranspose":
+            continue
+        attrs = {a.name: a for a in node.attribute}
+        if ("output_padding" not in attrs or "pads" not in attrs
+                or "output_shape" in attrs or "auto_pad" in attrs):
+            continue
+        extra = attrs["output_padding"].ints
+        pads = attrs["pads"].ints
+        rank = len(extra)
+        if len(pads) != 2 * rank or any(p < e for p, e in zip(pads[rank:], extra)):
+            continue
+        pads[rank:] = [p - e for p, e in zip(pads[rank:], extra)]
+        node.attribute.remove(attrs["output_padding"])
+        changed = True
+    return changed
 
 
 def select_provider(ort, device):
@@ -29,15 +53,26 @@ def session_for(ort, path, provider):
     options.intra_op_num_threads = 4
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     providers = [provider]
+    model = str(path)
     if provider == PROVIDERS["directml"]:
         options.enable_mem_pattern = False
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        if path.name == "decoder.onnx":
+            import onnx
+            # DirectML 1.23 also rejects the full fused partition after the
+            # ConvTranspose fix. Individual DML kernels give matching PCM.
+            options.add_session_config_entry("ep.dml.disable_graph_fusion", "1")
+            graph = onnx.load(path)
+            if normalize_decoder_padding(graph):
+                model = graph.SerializeToString()
+            del graph
     elif provider == PROVIDERS["cuda"]:
         ort.preload_dlls()
         providers[0] = (provider, {"cudnn_conv_algo_search": "HEURISTIC"})
     if provider != PROVIDERS["cpu"]:
         providers.append(PROVIDERS["cpu"])
-    session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
+    with _DML_LOCK if provider == PROVIDERS["directml"] else nullcontext():
+        session = ort.InferenceSession(model, sess_options=options, providers=providers)
     if session.get_providers()[0] != provider:
         raise RuntimeError(f"ONNX Runtime could not initialize {provider}")
     session.disable_fallback()
@@ -96,9 +131,10 @@ class OnnxKVAE:
         else:
             self._render(self._absent, self._absent)
 
-    @staticmethod
-    def _run(session, **inputs):
-        result = session.run(None, {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in inputs.items()})[0][0]
+    def _run(self, session, **inputs):
+        feed = {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in inputs.items()}
+        with _DML_LOCK if self.provider == PROVIDERS["directml"] else nullcontext():
+            result = session.run(None, feed)[0][0]
         if not np.isfinite(result).all():
             raise RuntimeError("Inference returned invalid audio or latents.")
         return result
