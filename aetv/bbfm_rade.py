@@ -140,6 +140,7 @@ class RadeMode:
         initial = []
         fargan = None
         good = frames = 0
+        acquired = False
         try:
             with self.torch.inference_mode():
                 self._reset_network()
@@ -149,6 +150,7 @@ class RadeMode:
                         resample = StreamResampler(6, 5)
                         pending = np.empty(0, np.complex64)
                         good = 0
+                        acquired = False
                         initial.clear()
                         self._reset_network()
                         if fargan:
@@ -164,7 +166,7 @@ class RadeMode:
                         latents = rx.rx(pending[:count])
                         pending = pending[count:]
                         if rx.state != "sync":
-                            if good:
+                            if acquired:
                                 self._reset_network()
                                 if fargan:
                                     self.lib.station_free_synthesizer(fargan)
@@ -173,10 +175,13 @@ class RadeMode:
                                 initial.clear()
                                 report(f"Searching · {frames} RADE frames")
                             good = 0
+                            acquired = False
                             continue
-                        good += 1
-                        if good < 3:
-                            continue
+                        if not acquired:
+                            good = good + 1 if rx.bad_fs == 0 else 0
+                            if good < 3:
+                                continue
+                            acquired = True
                         x = np.ascontiguousarray(rx.g * latents.real, dtype=np.float32).reshape(1, 1, LATENTS)
                         features = self.network(self.torch.from_numpy(x)).numpy()[0]
                         output = []

@@ -128,6 +128,7 @@ def _rtl_pcm(settings, stopped, notify):
         log_reader = Thread(target=logs, name="bbfm-rtl-log", daemon=True)
         watchdog.start()
         log_reader.start()
+        announced = False
         try:
             while not stopped():
                 data = process.stdout.read(65536)
@@ -138,6 +139,9 @@ def _rtl_pcm(settings, stopped, notify):
                 if len(data) % 2:
                     raise OSError("RTL-SDR returned an incomplete I/Q sample.")
                 last = time.monotonic()
+                if not announced:
+                    notify(f"Listening on {settings.frequency_hz / 1e6:.6f} MHz · RTL-SDR {settings.rtl_serial}")
+                    announced = True
                 yield detector.feed(data)
         finally:
             finished.set()

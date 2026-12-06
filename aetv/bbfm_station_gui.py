@@ -239,10 +239,13 @@ class Window(QMainWindow):
 
         current = self.port.currentText().strip() or self._port_override
         self.port.clear()
-        for port in list_ports.comports():
-            self.port.addItem(port.device)
+        ports = sorted(port.device for port in list_ports.comports() if port.vid is not None)
+        self.port.addItems(ports)
         if current:
             self.port.setEditText(current)
+        elif len(ports) != 1:
+            self.port.setCurrentIndex(-1)
+        self.port.lineEdit().setPlaceholderText("Select or enter a serial port")
         audio_devices = ()
         try:
             import sounddevice as sd
@@ -267,7 +270,9 @@ class Window(QMainWindow):
         if self.model_mode:
             self.config.setValue(f"models/{self.model_mode}", self.model_dir.text().strip())
         self.model_mode = self.mode.currentData()
-        self.model_dir.setText(self.config.value(f"models/{self.model_mode}", ""))
+        folder = Path.cwd() / ("kvae-bbfm-onnx" if self.model_mode == "kvae" else "rade-lmr60")
+        default = str(folder) if folder.is_dir() else ""
+        self.model_dir.setText(self.config.value(f"models/{self.model_mode}", default))
         self.compute.setEnabled(self.model_mode == "kvae")
 
     def _choose_models(self):
@@ -296,6 +301,9 @@ class Window(QMainWindow):
                 hz = int(value)
             except (InvalidOperation, ValueError):
                 raise ValueError("Enter the channel frequency in MHz, such as 432.750.") from None
+        needs_cable = action == "talk" or (action == "listen" and self.rx_source.currentData() == "dm32")
+        if needs_cable and not self.port.currentText().strip():
+            raise ValueError("Select the DM32 programming cable.")
         if not self.model_dir.text().strip():
             raise ValueError("Select the extracted model folder in Setup.")
         return StationSettings(

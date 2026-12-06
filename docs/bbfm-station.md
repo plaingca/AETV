@@ -19,7 +19,7 @@ station TX. For RTL-SDR receive alone, the DM32 setup is optional.
 ## Install the station
 
 Get the appropriate operator kit and the `kvae-bbfm-onnx.zip` bundle from the
-preview release. Extract them to separate folders.
+preview release. Extract the kit, then extract the model bundle inside the kit folder.
 
 - **Windows x64** requires 64-bit Python 3.12 with the Python Launcher.
   Run **Install-BBFM.cmd** once, then open **Start-BBFM.cmd**. This installs
@@ -28,7 +28,7 @@ preview release. Extract them to separate folders.
   following AETV's [Windows driver instructions](sdr-portable-setup.md). The DM32's
   programming cable uses its normal serial driver and appears as a COM port.
 - **Linux x64** requires Python 3.10 or newer, its venv module, and PortAudio.
-  On Debian or Ubuntu install `python3-venv libportaudio2 libxcb-cursor0`.
+  On Debian or Ubuntu install `python3-venv libportaudio2 libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0`.
   For RTL-SDR receive add `rtl-sdr`. Open a terminal in the kit folder and
   run `bash install-bbfm.sh --cuda` for NVIDIA CUDA, or
   `bash install-bbfm.sh` for CPU. Run `bash start-bbfm.sh` to open the app.
@@ -40,7 +40,7 @@ preview release. Extract them to separate folders.
   `bash install-rade.sh` once. Select **RADE BBFM · LMR60** on the Station
   tab, then select its extracted model folder in Setup.
 
-In **Setup**, browse to the extracted model folder and press **Test inference**.
+In **Setup**, verify the detected model folder or browse to it, then press **Test inference**.
 The app displays the active backend. KVAE includes the encoder, decoder, and
 noise-aware refiner in ONNX form. Automatic selection prefers DirectML on
 Windows and CUDA when available. If GPU initialization fails, select **CPU**
@@ -71,7 +71,8 @@ The radio accepts 8 kHz PCM for either mode.
 ## Validation
 
 The firmware preserve-codec install and discriminator streaming were exercised
-on one physical DM32. An RTX 4090 decoded all 750 frames from the saved 30-second
+on one physical DM32. A six-second passive capture delivered 47,200 samples
+with no discontinuities and returned the radio to idle. An RTX 4090 decoded all 750 frames from the saved 30-second
 DM32-to-RTL OTA capture with the station's I/Q and ONNX receiver. The RX RAM route
 has not yet had a passband sweep or a two-handheld over-the-air test. Windows
 DirectML performance requires testing on a Windows machine with a compatible GPU.

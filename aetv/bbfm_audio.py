@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from .bbfm import LATENT_DIM, LATENT_FRAMES, LatentBlock
-from .bbfm_stream import GROUP
+from .bbfm_stream import GROUP, pcm_blocks
 KVAE_REPO = "kandinskylab/KVAE-Audio"
 
 
