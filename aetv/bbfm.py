@@ -226,6 +226,9 @@ class Receiver:
         self._soft_decode = soft_decode
         self.protection = protection
         self._pilot_equalizer = pilot_equalizer
+        lookaround = getattr(pilot_equalizer, "lookaround_ticks", 0)
+        self._history = max(16, lookaround + 7)
+        self._lookahead = max(10, lookaround + 2)
         self._variance_projection = (replace(protection, basis=protection.basis**2)
                                      if pilot_equalizer is not None and protection.basis is not None else protection)
         self._sync = protection.sync
@@ -377,7 +380,7 @@ class Receiver:
         self._buf = np.r_[self._buf, filtered]
         while self._cursor is not None or self._acquire():
             nominal = int(round(self._cursor))
-            if nominal + FRAME_TICKS + 10 >= len(self._buf):
+            if nominal + FRAME_TICKS + self._lookahead >= len(self._buf):
                 break
             pos, score = self._best(nominal - 6, nominal + 6)
             phase, data, quality, noise = self._read(pos) if score >= .61 else (None, None, 0., np.inf)
@@ -427,7 +430,7 @@ class Receiver:
                 self._buf = self._buf[trim:]
                 self._cursor = None
         trim = (max(0, len(self._buf) - 2 * FRAME_TICKS - 14) if self._cursor is None
-                else max(0, int(self._cursor) - 16))
+                else max(0, int(self._cursor) - self._history))
         if trim:
             self._buf = self._buf[trim:]
             if self._cursor is not None:

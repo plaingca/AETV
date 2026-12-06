@@ -8,7 +8,7 @@ from threading import Event
 from PySide6.QtCore import QSettings, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -23,7 +23,8 @@ PROVIDER_NAMES = {
 }
 STYLE = """
 QMainWindow, QWidget#station { background:#101924; color:#e4edf3; }
-QLabel { color:#e4edf3; }
+QLabel, QCheckBox { color:#e4edf3; }
+QCheckBox:disabled { color:#798f9e; }
 QLabel#title { font-size:30px; font-weight:700; }
 QLabel#muted { color:#a3b6c7; }
 QLabel#status { color:#86dfcd; font-size:18px; font-weight:600; }
@@ -204,6 +205,8 @@ class Window(QMainWindow):
         self.radio_gain = QSpinBox(minimum=1, maximum=32)
         self.tx_peak = QSpinBox(minimum=1, maximum=32768)
         devices.addRow("DM32 RX gain / TX peak", _row(self.radio_gain, self.tx_peak))
+        self.dm32_pilot_mmse = QCheckBox("Use pilot-based MMSE for KVAE")
+        devices.addRow("DM32 RX equalizer", self.dm32_pilot_mmse)
         self.rtl_gain = QDoubleSpinBox(minimum=0., maximum=49.6, decimals=1, suffix=" dB")
         self.rtl_ppm = QDoubleSpinBox(minimum=-150., maximum=150., decimals=1, suffix=" ppm")
         devices.addRow("RTL gain / correction", _row(self.rtl_gain, self.rtl_ppm))
@@ -235,6 +238,7 @@ class Window(QMainWindow):
         for name, default, convert in (("radio_gain", 1, int), ("tx_peak", 25000, int),
                                        ("rtl_gain", 20., float), ("rtl_ppm", 0., float)):
             getattr(self, name).setValue(self.config.value(name, default, type=convert))
+        self.dm32_pilot_mmse.setChecked(self.config.value("dm32_pilot_mmse", False, type=bool))
         if overrides.get("model_dir"):
             self.config.setValue(f'models/{self.mode.currentData()}', overrides["model_dir"])
             self.model_mode = None
@@ -277,7 +281,7 @@ class Window(QMainWindow):
         folder = Path.cwd() / ("kvae-bbfm-onnx" if self.model_mode == "kvae" else "rade-lmr60")
         default = str(folder) if folder.is_dir() else ""
         self.model_dir.setText(self.config.value(f"models/{self.model_mode}", default))
-        self.compute.setEnabled(self.model_mode == "kvae")
+        self._controls()
 
     def _choose_models(self):
         folder = QFileDialog.getExistingDirectory(self, "Select BBFM model folder", self.model_dir.text())
@@ -291,6 +295,7 @@ class Window(QMainWindow):
             self.config.setValue(name, getattr(self, name).text().strip())
         for name in ("radio_gain", "tx_peak", "rtl_gain", "rtl_ppm"):
             self.config.setValue(name, getattr(self, name).value())
+        self.config.setValue("dm32_pilot_mmse", self.dm32_pilot_mmse.isChecked())
         self.config.setValue("port", self.port.currentText().strip())
         self.config.setValue(f"models/{self.model_mode}", self.model_dir.text().strip())
 
@@ -316,6 +321,7 @@ class Window(QMainWindow):
             self.rtl_serial.text().strip() or "0", self.rtl_gain.value(), self.rtl_ppm.value(),
             self.radio_gain.value(), self.tx_peak.value(), self.callsign.text().strip(),
             self.mic.currentData(), self.speaker.currentData(),
+            dm32_pilot_mmse=self.dm32_pilot_mmse.isChecked(),
         )
 
     def _controls(self):
@@ -340,6 +346,8 @@ class Window(QMainWindow):
             control.setEnabled(not busy)
         self.compute.setEnabled(not busy and self.model_mode == "kvae")
         self.rtl_serial.setEnabled(not busy and self.rx_source.currentData() == "rtl")
+        self.dm32_pilot_mmse.setEnabled(not busy and self.rx_source.currentData() == "dm32"
+                                       and self.mode.currentData() == "kvae")
         for control in (self.mode, self.rx_source, self.port, self.frequency, self.refresh):
             control.setEnabled(not busy)
         self.talk.setText("Finishing over…" if finishing else

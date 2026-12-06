@@ -17,6 +17,7 @@ from . import bbfm
 from .audio_io import AudioPlaybackStream, _play_chunk_stream_direct
 from .bbfm_cli import decode_stream, encode_stream
 from .bbfm_inference import OnnxKVAE
+from .bbfm_pilot_mmse import PilotMMSE, compensate_dm32_deemphasis
 from .bbfm_serial import OPEN_RX, OPEN_TIMED, Cable, StatusError, buffered_tx
 from .qrl import keying_envelope
 from .sdr import rtl_iq_to_complex, start_rtl_iq
@@ -54,6 +55,7 @@ class StationSettings:
     callsign: str = ""
     mic: int | None = None
     speaker: int | None = None
+    dm32_pilot_mmse: bool = False
 
 
 class FMDiscriminator:
@@ -285,7 +287,11 @@ class Station:
             yield from mode.receive(chunks, report)
         else:
             mode.reset()
-            receiver = bbfm.PassbandReceiver(protection=bbfm.SPECTRAL_TIGHT_PROTECTION)
+            mmse = settings.rx_source == "dm32" and settings.dm32_pilot_mmse
+            if mmse:
+                chunks = compensate_dm32_deemphasis(chunks)
+            receiver = bbfm.PassbandReceiver(protection=bbfm.SPECTRAL_TIGHT_PROTECTION,
+                                             pilot_equalizer=PilotMMSE() if mmse else None)
 
             def tracked():
                 last = 0.

@@ -3,6 +3,8 @@ name: BBFM Station preview
 on:
   push:
     branches: [codex/bbfm-station]
+  pull_request:
+    branches: [codex/bbfm-station]
   workflow_dispatch:
 
 permissions:
@@ -46,7 +48,7 @@ jobs:
             python -m pip install 'onnxruntime>=1.20,<1.24'
           fi
           python -m aetv.bbfm_station_gui --smoke
-          python -m pytest -q tests/test_bbfm.py tests/test_bbfm_station.py tests/test_bbfm_station_gui.py
+          python -m pytest -q tests/test_bbfm.py tests/test_bbfm_station.py tests/test_bbfm_station_gui.py tests/test_bbfm_pilot_mmse.py
       - name: Fetch the RADE model and build the native speech library
         run: |
           git init station-dist/rade
