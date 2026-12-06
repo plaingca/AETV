@@ -227,8 +227,17 @@ def test_decoder_output_padding_preserves_samples_and_weights(tmp_path):
     x = {"x": np.random.default_rng(9).normal(size=(1, 2, 7)).astype(np.float32)}
     expected = session_for(ort, path, "CPUExecutionProvider").run(None, x)[0]
     if "DmlExecutionProvider" in ort.get_available_providers():
-        dml = session_for(ort, path, "DmlExecutionProvider")
-        np.testing.assert_allclose(dml.run(None, x)[0], expected, atol=1e-5)
+        # A Windows runner can have the DirectML wheel and no DirectX adapter.
+        # Probe with a separate trivial graph so a decoder failure still fails the test.
+        probe = h.make_model(h.make_graph([h.make_node("Relu", ["x"], ["y"])], "device",
+                             [h.make_tensor_value_info("x", 1, [1])], [h.make_tensor_value_info("y", 1, [1])]),
+                             opset_imports=[h.make_opsetid("", 17)], ir_version=8)
+        options = ort.SessionOptions()
+        options.enable_mem_pattern = False
+        device = ort.InferenceSession(probe.SerializeToString(), options, providers=["DmlExecutionProvider"])
+        if "DmlExecutionProvider" in device.get_providers():
+            dml = session_for(ort, path, "DmlExecutionProvider")
+            np.testing.assert_allclose(dml.run(None, x)[0], expected, atol=1e-5)
     assert normalize_decoder_padding(model) and not normalize_decoder_padding(model)
     onnx.save(model, path)
     np.testing.assert_allclose(session_for(ort, path, "CPUExecutionProvider").run(None, x)[0], expected)
