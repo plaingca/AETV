@@ -300,3 +300,8 @@ and Pluto/RTL-SDR receive, plus experimental HackRF transmit/receive, an RF IQ
 waterfall, frequency dial, and separate gain
 controls. See [AC16 and SDR operation](docs/ac16-gui-and-sdr.md) for setup and
 portable-runtime details.
+
+## BBFM speech station
+
+Use the Windows/Linux [BBFM Station](docs/bbfm-station.md) to operate KVAE-Audio
+and optional RADE LMR60 through a DM32 programming cable or receive on an RTL-SDR.

@@ -36,6 +36,11 @@ gui = [
     "onnxruntime>=1.20,<1.24",
     "pyadi-iio>=0.0.20,<0.1",
 ]
+station = [
+    "pyside6>=6.6",
+    "pyserial>=3.5",
+    "sounddevice>=0.4.6",
+]
 train = [
     "torch>=2.2",
     "torchvision>=0.17",
@@ -54,6 +59,9 @@ dev = [
 [project.scripts]
 aetv = "aetv.cli:main"
 aetv-gui = "aetv.gui.app:main"
+
+[project.gui-scripts]
+aetv-bbfm-station = "aetv.bbfm_station_gui:main"
 
 [project.urls]
 Homepage = "https://github.com/plaingca/AETV"

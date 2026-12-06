@@ -62,6 +62,11 @@ ham = [
     { name = "soundcard", marker = "sys_platform == 'win32'" },
     { name = "sounddevice" },
 ]
+station = [
+    { name = "pyserial" },
+    { name = "pyside6" },
+    { name = "sounddevice" },
+]
 train = [
     { name = "datasets" },
     { name = "huggingface-hub" },
@@ -90,7 +95,9 @@ requires-dist = [
     { name = "pyadi-iio", marker = "extra == 'gui'", specifier = ">=0.0.20,<0.1" },
     { name = "pylance", marker = "extra == 'train'", specifier = ">=10,<11" },
     { name = "pyserial", marker = "extra == 'gui'", specifier = ">=3.5" },
+    { name = "pyserial", marker = "extra == 'station'", specifier = ">=3.5" },
     { name = "pyside6", marker = "extra == 'gui'", specifier = ">=6.6" },
+    { name = "pyside6", marker = "extra == 'station'", specifier = ">=6.6" },
     { name = "pystoi", marker = "extra == 'train'", specifier = ">=0.4.1" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "scipy", specifier = ">=1.10" },
@@ -98,12 +105,13 @@ requires-dist = [
     { name = "soundcard", marker = "sys_platform == 'win32' and extra == 'ham'", specifier = ">=0.4.3" },
     { name = "sounddevice", marker = "extra == 'gui'", specifier = ">=0.4.6" },
     { name = "sounddevice", marker = "extra == 'ham'", specifier = ">=0.4.6" },
+    { name = "sounddevice", marker = "extra == 'station'", specifier = ">=0.4.6" },
     { name = "tensorboard", marker = "extra == 'train'", specifier = ">=2.14" },
     { name = "torch", marker = "extra == 'train'", specifier = ">=2.2" },
     { name = "torchvision", marker = "extra == 'train'", specifier = ">=0.17" },
     { name = "websockets", marker = "extra == 'gui'", specifier = ">=12.0" },
 ]
-provides-extras = ["ham", "gui", "train", "dev"]
+provides-extras = ["ham", "gui", "station", "train", "dev"]
 
 [[package]]
 name = "aiohappyeyeballs"

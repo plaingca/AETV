@@ -1,0 +1,204 @@
+"""Native FreeDV RADE LMR60 model and published single-carrier BBFM modem."""
+
+from contextlib import contextmanager
+import ctypes
+from importlib import import_module
+from itertools import chain
+from pathlib import Path
+import sys
+
+import numpy as np
+from numpy.ctypeslib import ndpointer
+
+from .audio_io import StreamResampler
+from .bbfm_inference import _digest
+
+LMR60_SHA256 = "5cd7c7bbfc656a35ae0ab9a49c0b36fd898ec69628c95d46fba1087eb6043cb1"
+RADE_SOURCE = "a8f934f6e1e5dfd35f15da59eed381a4dd987b97"
+FEATURES = 20
+SAMPLES = 160
+FRAMES = 4
+LATENTS = 80
+
+
+def _native_library(folder):
+    if sys.platform == "win32":
+        name = "station_rade.dll"
+    elif sys.platform == "darwin":
+        name = "libstation_rade.dylib"
+    else:
+        name = "libstation_rade.so"
+    lib = ctypes.CDLL(str(folder / name))
+    ptr = ctypes.c_void_p
+    pcm = ndpointer(np.int16, ndim=1, shape=(SAMPLES,), flags="C_CONTIGUOUS")
+    features = ndpointer(np.float32, ndim=1, shape=(36,), flags="C_CONTIGUOUS")
+    in_features = ndpointer(np.float32, ndim=1, shape=(FEATURES,), flags="C_CONTIGUOUS")
+    history = ndpointer(np.float32, ndim=1, shape=(5 * FEATURES,), flags="C_CONTIGUOUS")
+    synth = ndpointer(np.float32, ndim=1, shape=(SAMPLES,), flags="C_CONTIGUOUS")
+    for name, args, result in (
+        ("station_analyzer", [], ptr), ("station_free_analyzer", [ptr], None),
+        ("station_analyze", [ptr, pcm, features], None),
+        ("station_synthesizer", [history], ptr), ("station_free_synthesizer", [ptr], None),
+        ("station_synthesize", [ptr, in_features, synth], None),
+    ):
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = args, result
+    return lib
+
+
+def _analysis_blocks(chunks):
+    pending = np.empty(0, np.float32)
+    down = StreamResampler(1, 3)
+    width = SAMPLES * FRAMES
+    for chunk in chain(chunks, (np.zeros(down.pad, np.float32),)):
+        pending = np.concatenate((pending, down(chunk)))
+        while len(pending) >= width:
+            block = pending[:width]
+            pending = pending[width:]
+            yield np.rint(np.clip(block, -1, 1) * 32767).astype(np.int16).reshape(FRAMES, SAMPLES)
+    if pending.size:
+        yield np.rint(np.clip(np.pad(pending, (0, width - len(pending))), -1, 1) *
+                      32767).astype(np.int16).reshape(FRAMES, SAMPLES)
+
+
+class RadeMode:
+    provider = "RADE LMR60 CPU"
+
+    def __init__(self, folder, *, encode):
+        folder = Path(folder).resolve()
+        checkpoint = folder / "lmr60.pth"
+        if not checkpoint.is_file() or not (folder / "radae" / "__init__.py").is_file():
+            raise FileNotFoundError("Select the extracted RADE BBFM bundle in Setup.")
+        if _digest(checkpoint) != LMR60_SHA256:
+            raise ValueError("The RADE LMR60 checkpoint failed its checksum.")
+        try:
+            import torch
+        except ImportError as exc:
+            raise RuntimeError("Install the RADE dependencies (torch and matplotlib).") from exc
+        self.torch = torch
+        torch.set_num_threads(2)
+        # Load the upstream Python reference from its selected bundle.
+        sys.path.insert(0, str(folder))
+        try:
+            radae = import_module("radae")
+            if Path(radae.__file__).resolve().parent != folder / "radae":
+                raise RuntimeError("Restart the station after changing the RADE model directory.")
+        finally:
+            sys.path.remove(str(folder))
+        self.modem_type = radae.single_carrier
+        model = radae.BBFM(FEATURES, LATENTS, -100., stateful_decoder=True)
+        payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        model.load_state_dict(payload["state_dict"], strict=False)
+        if encode:
+            model.core_encoder_statefull_load_state_dict()
+            self.network = model.core_encoder_statefull.module.cpu().eval()
+        else:
+            model.core_decoder_statefull_load_state_dict()
+            self.network = model.core_decoder_statefull.module.cpu().eval()
+        self.lib = _native_library(folder)
+
+    def _reset_network(self):
+        for layer in self.network.children():
+            reset = getattr(layer, "reset", None)
+            if reset is not None:
+                reset()
+
+    @contextmanager
+    def _analyzer(self):
+        state = self.lib.station_analyzer()
+        if not state:
+            raise OSError("Opus could not initialize LPCNet analysis.")
+        try:
+            yield state
+        finally:
+            self.lib.station_free_analyzer(state)
+
+    def transmit(self, chunks):
+        tx = self.modem_type(Rs=2400, Fs=9600, fcentreHz=0)
+        resample = StreamResampler(5, 6)
+        features = np.empty((FRAMES, 36), np.float32)
+        with self._analyzer() as analyzer, self.torch.inference_mode():
+            self._reset_network()
+            for _ in range(4):
+                pulse = resample(tx.tx(np.zeros(LATENTS, np.float32)).real)
+                yield np.rint(np.clip(.5 * pulse, -1, 1) * 127).astype(np.int8).tobytes()
+            for pcm in _analysis_blocks(chunks):
+                for i, frame in enumerate(pcm):
+                    self.lib.station_analyze(analyzer, frame, features[i])
+                values = np.ascontiguousarray(features[None, :, :FEATURES])
+                z = self.network(self.torch.from_numpy(values)).numpy().reshape(LATENTS)
+                pulse = resample(tx.tx(z).real)
+                yield np.rint(np.clip(.5 * pulse, -1, 1) * 127).astype(np.int8).tobytes()
+            tail = resample(np.zeros(2 * tx.nin))
+            yield np.rint(np.clip(.5 * tail, -1, 1) * 127).astype(np.int8).tobytes()
+
+    def receive(self, chunks, report):
+        rx = self.modem_type(Rs=2400, Fs=9600, fcentreHz=0)
+        resample = StreamResampler(6, 5)
+        audio_up = StreamResampler(3, 1)
+        pending = np.empty(0, np.complex64)
+        initial = []
+        fargan = None
+        good = frames = 0
+        try:
+            with self.torch.inference_mode():
+                self._reset_network()
+                for chunk in chunks:
+                    if chunk is None:
+                        rx = self.modem_type(Rs=2400, Fs=9600, fcentreHz=0)
+                        resample = StreamResampler(6, 5)
+                        pending = np.empty(0, np.complex64)
+                        good = 0
+                        initial.clear()
+                        self._reset_network()
+                        if fargan:
+                            self.lib.station_free_synthesizer(fargan)
+                            fargan = None
+                        audio_up = StreamResampler(3, 1)
+                        continue
+                    pcm = np.frombuffer(chunk, np.int8) / 127.
+                    pcm = resample(pcm).astype(np.complex64)
+                    pending = np.concatenate((pending, pcm))
+                    while len(pending) >= rx.nin:
+                        count = rx.nin
+                        latents = rx.rx(pending[:count])
+                        pending = pending[count:]
+                        if rx.state != "sync":
+                            if good:
+                                self._reset_network()
+                                if fargan:
+                                    self.lib.station_free_synthesizer(fargan)
+                                    fargan = None
+                                audio_up = StreamResampler(3, 1)
+                                initial.clear()
+                                report(f"Searching · {frames} RADE frames")
+                            good = 0
+                            continue
+                        good += 1
+                        if good < 3:
+                            continue
+                        x = np.ascontiguousarray(rx.g * latents.real, dtype=np.float32).reshape(1, 1, LATENTS)
+                        features = self.network(self.torch.from_numpy(x)).numpy()[0]
+                        output = []
+                        for feature in features:
+                            feature = np.ascontiguousarray(feature)
+                            if fargan is None:
+                                initial.append(feature)
+                                if len(initial) == 5:
+                                    fargan = self.lib.station_synthesizer(np.concatenate(initial))
+                                    if not fargan:
+                                        raise OSError("Opus could not initialize FARGAN synthesis.")
+                                    initial.clear()
+                                continue
+                            pcm16 = np.empty(SAMPLES, np.float32)
+                            self.lib.station_synthesize(fargan, feature, pcm16)
+                            output.append(pcm16)
+                        if output:
+                            pcm48 = audio_up(np.concatenate(output))
+                            yield np.clip(pcm48, -1., 1.).astype(np.float32)
+                        frames += 1
+                        if frames == 1 or frames % 12 == 0:
+                            report(f"Locked · {frames} RADE frames")
+        finally:
+            if fargan:
+                self.lib.station_free_synthesizer(fargan)

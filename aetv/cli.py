@@ -243,6 +243,7 @@ def _display_video(frames: np.ndarray, fps: float) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .bbfm_cli import add_parser as add_bbfm_parser
     from .quadrf_receive import add_receive_arguments, receive_command
 
     parser = argparse.ArgumentParser(
@@ -250,6 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Autoencoder Television: analog video over HF OFDM for amateur radio.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    add_bbfm_parser(sub)
 
     send = sub.add_parser("send", help="encode webcam or file video to an AETV waveform")
     _add_common(send)

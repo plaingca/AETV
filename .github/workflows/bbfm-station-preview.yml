@@ -1,0 +1,71 @@
+name: BBFM Station preview
+
+on:
+  push:
+    branches: [codex/bbfm-station]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  operator-kit:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      RADE_REF: a8f934f6e1e5dfd35f15da59eed381a4dd987b97
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and smoke-test the wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir station-dist/wheels
+          wheel=(station-dist/wheels/aetv-*.whl)
+          python -m pip install "${wheel[0]}[station]" pytest
+          if [[ "${{ matrix.platform }}" == windows ]]; then
+            python -m pip install 'onnxruntime-directml>=1.20,<1.24'
+            python -c 'import onnxruntime as o; assert "DmlExecutionProvider" in o.get_available_providers()'
+          else
+            python -m pip install 'onnxruntime>=1.20,<1.24'
+          fi
+          python -m aetv.bbfm_station_gui --smoke
+          python -m pytest -q tests/test_bbfm.py tests/test_bbfm_station.py
+      - name: Fetch the RADE model and build the native speech library
+        run: |
+          git init station-dist/rade
+          git -C station-dist/rade fetch --depth=1 https://github.com/drowe67/radae.git "$RADE_REF"
+          git -C station-dist/rade checkout --detach FETCH_HEAD
+          cmake -S support/rade -B station-dist/native -DCMAKE_BUILD_TYPE=Release
+          cmake --build station-dist/native --config Release --parallel 4
+          cmake --install station-dist/native --config Release --prefix "$PWD/station-dist/rade-native"
+      - name: Package the station kits and RADE bundles
+        run: |
+          wheel=(station-dist/wheels/aetv-*.whl)
+          extra=()
+          if [[ "${{ matrix.platform }}" == windows ]]; then
+            python -m pip install zstandard
+            python scripts/fetch_sdr_windows.py --rtl-only --output station-dist/sdr
+            extra=(--rtl station-dist/sdr)
+          fi
+          python scripts/package_bbfm_station.py --platform "${{ matrix.platform }}" \
+            --wheel "${wheel[0]}" --output station-dist/kits --rade-source station-dist/rade \
+            --rade-native station-dist/rade-native "${extra[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bbfm-station-${{ matrix.platform }}
+          path: station-dist/kits/*.zip
+          if-no-files-found: error

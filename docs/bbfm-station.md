@@ -1,0 +1,83 @@
+# AETV BBFM Station
+
+A half-duplex speech station for Windows and Linux. Send and receive with one
+Baofeng DM-32UV and its programming cable, or listen from a separate RTL-SDR.
+The receiver runs on the computer and plays speech on its selected output device.
+
+## Set up the radio
+
+For cable RX or TX, install the [BBFM RadioFoundry preview](https://github.com/plaingca/RadioFoundry/releases/tag/bbfm-station-preview).
+Follow the [codec-preserving DM32 install steps](https://github.com/plaingca/RadioFoundry/blob/codex/dm32-bbfm/BBFM-DM32.md).
+Updating from RadioFoundry uses the RAM stub and verifies the installed AMBE
+codec before and after. A first install from factory firmware uses the supported
+manufacturer image and RadioFoundry's normal codec merge. The station app
+connects to a running radio and contains no firmware writer.
+
+Select a 25 kHz wide analog FM simplex channel. Set the lowest power level for
+station TX. For RTL-SDR receive alone, the DM32 setup is optional.
+
+## Install the station
+
+Get the appropriate operator kit and the `kvae-bbfm-onnx.zip` bundle from the
+preview release. Extract them to separate folders.
+
+- **Windows x64** requires 64-bit Python 3.12 with the Python Launcher.
+  Run **Install-BBFM.cmd** once, then open **Start-BBFM.cmd**. This installs
+  ONNX Runtime DirectML in the station's local environment. For RTL-SDR, the
+  kit includes the receive utility. Install WinUSB on the RTL-SDR interface
+  following AETV's [Windows driver instructions](sdr-portable-setup.md). The DM32's
+  programming cable uses its normal serial driver and appears as a COM port.
+- **Linux x64** requires Python 3.10 or newer, its venv module, and PortAudio.
+  On Debian or Ubuntu install `python3-venv libportaudio2 libxcb-cursor0`.
+  For RTL-SDR receive add `rtl-sdr`. Open a terminal in the kit folder and
+  run `bash install-bbfm.sh --cuda` for NVIDIA CUDA, or
+  `bash install-bbfm.sh` for CPU. Run `bash start-bbfm.sh` to open the app.
+  Give your user access to the serial port through the distribution's serial
+  access group. If the CH340 device appears in USB listings and has no
+  `/dev/ttyUSB*` port, check the kernel log for an existing USB driver claim.
+- **Optional RADE mode** uses `rade-lmr60-<platform>-x64.zip` from the same
+  release. Extract it and run **Install-RADE.cmd** or
+  `bash install-rade.sh` once. Select **RADE BBFM · LMR60** on the Station
+  tab, then select its extracted model folder in Setup.
+
+In **Setup**, browse to the extracted model folder and press **Test inference**.
+The app displays the active backend. KVAE includes the encoder, decoder, and
+noise-aware refiner in ONNX form. Automatic selection prefers DirectML on
+Windows and CUDA when available. If GPU initialization fails, select **CPU**
+for compatibility testing. RADE uses the upstream CPU analysis/synthesis and
+model. Both ends must use the same over-the-air mode.
+
+## Operate
+
+1. Choose a mode and receive source. With DM32 cable RX, tune the radio itself.
+   With RTL-SDR, enter the frequency in MHz and the dongle's index or serial.
+2. Choose **Start listening**. Decoded speech plays on the selected speakers.
+3. Enter the radio's exact simplex frequency and select its programming cable
+   to transmit. Choose **Start talking**, speak after the buffering status
+   appears, then choose **Finish over**. The station drains the buffered speech
+   and resumes listening if it was receiving before the over. The radio
+   automatically releases PTT at the end of the over or host timeout.
+4. Use **Stop** to abort a session. A call sign in Setup adds Morse identification
+   before and after an over. The DM32 TX peak and RTL tuner gain can be adjusted
+   in Setup.
+
+The **KVAE-Audio** mode uses AETV spectral-tight framing at 4,800 real symbols/s.
+The **RADE** option uses the upstream LMR60 checkpoint, LPCNet features, FARGAN
+synthesis, and the published 2,400-symbol/s real single-carrier modem at
+zero-Hz center. This is the public `dr-bbfm` reference modem geometry, distinct
+from the 4,800-symbol/s radio demonstration described in the RADE paper.
+The radio accepts 8 kHz PCM for either mode.
+
+## Validation
+
+The firmware preserve-codec install and discriminator streaming were exercised
+on one physical DM32. An RTX 4090 decoded all 750 frames from the saved 30-second
+DM32-to-RTL OTA capture with the station's I/Q and ONNX receiver. The RX RAM route
+has not yet had a passband sweep or a two-handheld over-the-air test. Windows
+DirectML performance requires testing on a Windows machine with a compatible GPU.
+
+Developers can install the station from this branch with `pip install -e '.[station]'`
+plus one ONNX Runtime package, then run `aetv-bbfm-station`. Use
+`scripts/export_bbfm_station.py` with PyTorch, Diffusers 0.42 or newer, and ONNX
+to export the KVAE graphs. The [mode architecture and evidence](bbfm-dm32.md)
+describe the transmitter, receiver, and RF comparisons.

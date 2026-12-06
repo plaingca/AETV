@@ -1,0 +1,440 @@
+"""Desktop controls for AETV BBFM stations."""
+
+import argparse
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from threading import Event
+
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, Signal
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from .bbfm_station import Station, StationSettings
+
+MODES = {"kvae": "KVAE-Audio · High quality", "rade": "RADE BBFM · LMR60"}
+COMPUTE = {"auto": "Automatic (GPU preferred)", "directml": "DirectML", "cuda": "CUDA", "cpu": "CPU"}
+STYLE = """
+QMainWindow, QWidget#station { background:#101924; color:#e4edf3; }
+QLabel { color:#e4edf3; }
+QLabel#title { font-size:30px; font-weight:700; }
+QLabel#muted { color:#a3b6c7; }
+QLabel#status { color:#86dfcd; font-size:18px; font-weight:600; }
+QLabel#error { color:#ffc4a9; }
+QFrame#panel { border:1px solid #314453; border-radius:8px; background:#172433; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+    color:#eef6f8; background:#101924; border:1px solid #405668; border-radius:4px;
+    padding:6px 8px; selection-background-color:#25746e;
+}
+QComboBox QAbstractItemView { background:#1b2b39; color:#edf5f8; selection-background-color:#25746e; }
+QTabWidget::pane { border:0; }
+QTabBar::tab { min-width:88px; padding:9px; color:#a3b6c7; border-bottom:2px solid transparent; }
+QTabBar::tab:selected { color:#86dfcd; border-color:#48b5a5; }
+QPushButton { padding:8px 14px; color:#edf5f8; background:#294053; border:1px solid #486075; border-radius:5px; }
+QPushButton:hover { background:#35556b; }
+QPushButton:disabled { color:#798f9e; background:#1d2c3b; border-color:#314453; }
+QPushButton#listen:enabled { background:#14675e; border-color:#4cb09d; }
+QPushButton#talk:enabled { background:#7d391f; border-color:#b6694d; }
+"""
+
+
+def _combo(options):
+    combo = QComboBox()
+    for value, label in options.items():
+        combo.addItem(label, value)
+    return combo
+
+
+def _line(placeholder=""):
+    widget = QLineEdit()
+    widget.setPlaceholderText(placeholder)
+    return widget
+
+
+def _row(*widgets):
+    line = QHBoxLayout()
+    for widget in widgets:
+        line.addWidget(widget)
+    container = QWidget()
+    container.setLayout(line)
+    line.setContentsMargins(0, 0, 0, 0)
+    return container
+
+
+def _panel(parent):
+    panel = QFrame()
+    panel.setObjectName("panel")
+    layout = QFormLayout(panel)
+    layout.setContentsMargins(16, 14, 16, 14)
+    layout.setVerticalSpacing(10)
+    parent.addWidget(panel)
+    return layout
+
+
+class Job(QObject):
+    status = Signal(str)
+    stats = Signal(str)
+    failed = Signal(str)
+    done = Signal()
+
+    def __init__(self, station, action, settings):
+        super().__init__()
+        self.station, self.action, self.settings = station, action, settings
+        self.stop = Event()
+        self.release = Event()
+
+    def run(self):
+        try:
+            if self.action == "listen":
+                for _ in self.station.listen(self.settings, self.stop.is_set, self.status.emit, self.stats.emit):
+                    pass
+            elif self.action == "talk":
+                count = self.station.transmit(self.settings, self.release.is_set, self.stop.is_set, self.status.emit)
+                if count:
+                    self.status.emit(f"Over complete · {count / 8000:.1f} s on the modem")
+            else:
+                provider = self.station.test(self.settings)
+                self.status.emit(f"Models ready · {provider}")
+        except Exception as exc:
+            if not self.stop.is_set():
+                self.failed.emit(str(exc))
+        finally:
+            self.done.emit()
+
+
+class Window(QMainWindow):
+    def __init__(self, *, overrides=None):
+        super().__init__()
+        self.setWindowTitle("AETV BBFM Station")
+        self.resize(672, 565)
+        self.setMinimumSize(560, 510)
+        self.station = Station()
+        self.config = QSettings("AETV", "BBFM Station")
+        self.thread = self.job = None
+        self.next_action = None
+        self.return_to_rx = False
+        self.closing = False
+        self.talking = False
+
+        root = QWidget(objectName="station")
+        self.setCentralWidget(root)
+        page = QVBoxLayout(root)
+        page.setContentsMargins(24, 20, 24, 18)
+        page.setSpacing(12)
+        page.addWidget(QLabel("BBFM Station", objectName="title"))
+        self.status = QLabel("Ready", objectName="status")
+        self.status.setWordWrap(True)
+        page.addWidget(self.status)
+        self.tabs = QTabWidget()
+        page.addWidget(self.tabs, 1)
+
+        operating = QWidget()
+        operating_layout = QVBoxLayout(operating)
+        operating_layout.setContentsMargins(0, 12, 0, 0)
+        operating_layout.setSpacing(10)
+        self.tabs.addTab(operating, "Station")
+        tuners = _panel(operating_layout)
+        self.mode = _combo(MODES)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        tuners.addRow("Mode", self.mode)
+        self.rx_source = _combo({"dm32": "DM32 programming cable", "rtl": "RTL-SDR"})
+        self.rx_source.currentIndexChanged.connect(self._controls)
+        tuners.addRow("Receive from", self.rx_source)
+        self.frequency = _line("MHz")
+        tuners.addRow("Frequency (MHz)", self.frequency)
+        self.port = QComboBox(editable=True)
+        self.port.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        refresh = QPushButton("Refresh")
+        refresh.clicked.connect(self._devices)
+        tuners.addRow("DM32 cable", _row(self.port, refresh))
+        self.rtl_serial = _line("Index or serial")
+        tuners.addRow("RTL device", self.rtl_serial)
+
+        buttons = QHBoxLayout()
+        self.listen = QPushButton("Start listening", objectName="listen")
+        self.listen.clicked.connect(self._listen)
+        self.talk = QPushButton("Start talking", objectName="talk")
+        self.talk.clicked.connect(self._talk)
+        self.stop = QPushButton("Stop")
+        self.stop.clicked.connect(self._stop)
+        for button in (self.listen, self.talk, self.stop):
+            button.setMinimumHeight(48)
+            buttons.addWidget(button)
+        operating_layout.addLayout(buttons)
+        self.guide = QLabel(
+            "For TX, select the same wide FM simplex channel and lowest power on the DM32.",
+            objectName="muted", wordWrap=True)
+        operating_layout.addWidget(self.guide)
+        operating_layout.addStretch()
+
+        setup = QWidget()
+        setup_layout = QVBoxLayout(setup)
+        setup_layout.setContentsMargins(0, 12, 0, 0)
+        setup_layout.setSpacing(9)
+        self.tabs.addTab(setup, "Setup")
+        models = _panel(setup_layout)
+        self.model_dir = _line("Extracted model folder")
+        choose = QPushButton("Browse…")
+        choose.clicked.connect(self._choose_models)
+        models.addRow("Models", _row(self.model_dir, choose))
+        self.compute = _combo(COMPUTE)
+        models.addRow("KVAE inference", self.compute)
+        self.test = QPushButton("Test inference")
+        self.test.clicked.connect(lambda: self._start("test"))
+        models.addRow("", self.test)
+        self.download = QLabel(
+            '<a style="color:#86dfcd" href="https://github.com/plaingca/RadioFoundry/releases/tag/bbfm-station-preview">Model bundles and firmware</a>')
+        self.download.setOpenExternalLinks(True)
+        models.addRow("", self.download)
+
+        devices = _panel(setup_layout)
+        self.mic = QComboBox()
+        self.speaker = QComboBox()
+        devices.addRow("Microphone", self.mic)
+        devices.addRow("Speakers", self.speaker)
+        self.callsign = _line("Optional Morse identification")
+        self.callsign.setMaxLength(12)
+        devices.addRow("Call sign", self.callsign)
+        self.radio_gain = QSpinBox(minimum=1, maximum=32)
+        self.tx_peak = QSpinBox(minimum=1, maximum=32768)
+        devices.addRow("DM32 RX gain / TX peak", _row(self.radio_gain, self.tx_peak))
+        self.rtl_gain = QDoubleSpinBox(minimum=0., maximum=49.6, decimals=1, suffix=" dB")
+        self.rtl_ppm = QDoubleSpinBox(minimum=-150., maximum=150., decimals=1, suffix=" ppm")
+        devices.addRow("RTL gain / correction", _row(self.rtl_gain, self.rtl_ppm))
+        setup_layout.addStretch()
+
+        self.stats = QLabel("", objectName="muted")
+        self.stats.setWordWrap(True)
+        page.addWidget(self.stats)
+        self.error = QLabel("", objectName="error", wordWrap=True)
+        self.error.hide()
+        page.addWidget(self.error)
+        self.model_mode = None
+        self._port_override, self._mic_device, self._speaker_device = "", None, None
+        self._restore(overrides or {})
+        self._devices()
+        self._mode_changed()
+        self._controls()
+
+    def _restore(self, overrides):
+        for name, default in (("mode", "kvae"), ("rx_source", "dm32"), ("compute", "auto")):
+            control = getattr(self, name)
+            control.setCurrentIndex(max(0, control.findData(overrides.get(name, self.config.value(name, default)))))
+        for name, default in (("frequency", ""), ("rtl_serial", "0"), ("callsign", "")):
+            getattr(self, name).setText(str(overrides.get(name, self.config.value(name, default))))
+        self._port_override = overrides.get("port", self.config.value("port", ""))
+        self._mic_device = self.config.value("mic", None)
+        self._speaker_device = self.config.value("speaker", None)
+        for name, default, convert in (("radio_gain", 1, int), ("tx_peak", 25000, int),
+                                       ("rtl_gain", 20., float), ("rtl_ppm", 0., float)):
+            getattr(self, name).setValue(self.config.value(name, default, type=convert))
+        if overrides.get("model_dir"):
+            self.config.setValue(f'models/{self.mode.currentData()}', overrides["model_dir"])
+            self.model_mode = None
+
+    def _devices(self):
+        from serial.tools import list_ports
+
+        current = self.port.currentText().strip() or self._port_override
+        self.port.clear()
+        for port in list_ports.comports():
+            self.port.addItem(port.device)
+        if current:
+            self.port.setEditText(current)
+        audio_devices = ()
+        try:
+            import sounddevice as sd
+            audio_devices = sd.query_devices()
+        except (ImportError, OSError, RuntimeError):
+            pass
+        for control, kind, restored in ((self.mic, "input", self._mic_device),
+                                        (self.speaker, "output", self._speaker_device)):
+            selected = control.currentData()
+            control.clear()
+            control.addItem("System default", None)
+            for i, info in enumerate(audio_devices):
+                if info[f"max_{kind}_channels"]:
+                    control.addItem(info["name"], i)
+            value = selected if selected is not None else restored
+            if value is not None:
+                control.setCurrentIndex(max(0, control.findData(int(value))))
+
+    def _mode_changed(self):
+        if not hasattr(self, "model_dir"):
+            return
+        if self.model_mode:
+            self.config.setValue(f"models/{self.model_mode}", self.model_dir.text().strip())
+        self.model_mode = self.mode.currentData()
+        self.model_dir.setText(self.config.value(f"models/{self.model_mode}", ""))
+        self.compute.setEnabled(self.model_mode == "kvae")
+
+    def _choose_models(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select BBFM model folder", self.model_dir.text())
+        if folder:
+            self.model_dir.setText(folder)
+
+    def _save(self):
+        for name in ("mode", "rx_source", "compute", "mic", "speaker"):
+            self.config.setValue(name, getattr(self, name).currentData())
+        for name in ("frequency", "rtl_serial", "callsign"):
+            self.config.setValue(name, getattr(self, name).text().strip())
+        for name in ("radio_gain", "tx_peak", "rtl_gain", "rtl_ppm"):
+            self.config.setValue(name, getattr(self, name).value())
+        self.config.setValue("port", self.port.currentText().strip())
+        self.config.setValue(f"models/{self.model_mode}", self.model_dir.text().strip())
+
+    def _settings(self, action):
+        mhz = self.frequency.text().strip()
+        hz = 0
+        if action == "talk" or (action == "listen" and self.rx_source.currentData() == "rtl"):
+            try:
+                value = Decimal(mhz) * 1_000_000
+                if not value.is_finite() or not 0 < value <= 1_000_000_000 or value != int(value):
+                    raise ValueError
+                hz = int(value)
+            except (InvalidOperation, ValueError):
+                raise ValueError("Enter the channel frequency in MHz, such as 432.750.") from None
+        if not self.model_dir.text().strip():
+            raise ValueError("Select the extracted model folder in Setup.")
+        return StationSettings(
+            self.model_dir.text().strip(), self.compute.currentData(), self.mode.currentData(),
+            self.rx_source.currentData(), self.port.currentText().strip(), hz,
+            self.rtl_serial.text().strip() or "0", self.rtl_gain.value(), self.rtl_ppm.value(),
+            self.radio_gain.value(), self.tx_peak.value(), self.callsign.text().strip(),
+            self.mic.currentData(), self.speaker.currentData(),
+        )
+
+    def _controls(self):
+        if not hasattr(self, "listen"):
+            return
+        busy = self.job is not None
+        action = self.job.action if busy else None
+        self.listen.setEnabled(not busy)
+        self.talk.setEnabled(not busy or action in ("listen", "talk"))
+        self.stop.setEnabled(busy)
+        self.test.setEnabled(not busy)
+        self.rtl_serial.setEnabled(not busy and self.rx_source.currentData() == "rtl")
+        for control in (self.mode, self.rx_source, self.port, self.frequency):
+            control.setEnabled(not busy)
+        self.talk.setText("Finish over" if self.talking else "Start talking")
+
+    def _start(self, action):
+        if self.job:
+            return
+        self.error.hide()
+        self.stats.clear()
+        try:
+            settings = self._settings(action)
+        except ValueError as exc:
+            self._failed(str(exc))
+            return
+        self._save()
+        self.job = Job(self.station, action, settings)
+        self.thread = QThread(self)
+        self.job.moveToThread(self.thread)
+        self.thread.started.connect(self.job.run)
+        self.job.status.connect(self.status.setText)
+        self.job.stats.connect(self.stats.setText)
+        self.job.failed.connect(self._failed)
+        self.job.done.connect(self.thread.quit)
+        self.job.done.connect(self.job.deleteLater)
+        self.thread.finished.connect(self._finished)
+        self.thread.start()
+        self.status.setText("Preparing inference…")
+        self._controls()
+
+    def _listen(self):
+        self._start("listen")
+
+    def _talk(self):
+        if self.talking:
+            self.talking = False
+            if self.job.action == "talk":
+                self.job.release.set()
+                self.talk.setEnabled(False)
+                self.talk.setText("Finishing…")
+            else:
+                self.next_action = "listen"
+            return
+        try:
+            self._settings("talk")
+        except ValueError as exc:
+            self._failed(str(exc))
+            return
+        self.talking = True
+        if self.job and self.job.action == "listen":
+            self.return_to_rx = True
+            self.next_action = "talk"
+            self.job.stop.set()
+            self._controls()
+        else:
+            self.return_to_rx = False
+            self._start("talk")
+
+    def _stop(self):
+        self.return_to_rx = self.talking = False
+        self.next_action = None
+        if self.job:
+            self.job.stop.set()
+            self.talk.setEnabled(False)
+
+    def _failed(self, message):
+        self.status.setText("Station needs attention")
+        self.error.setText(message)
+        self.error.show()
+        self.return_to_rx = False
+
+    def _finished(self):
+        action = self.job.action
+        self.thread.deleteLater()
+        self.thread = self.job = None
+        if self.closing:
+            self.close()
+            return
+        if action == "talk":
+            self.talking = False
+            if self.return_to_rx:
+                self.next_action = "listen"
+        self.return_to_rx = False if action == "talk" else self.return_to_rx
+        following = self.next_action
+        self.next_action = None
+        if following:
+            self._start(following)
+        elif action == "listen" and not self.error.isVisible():
+            self.status.setText("Listening stopped")
+        self._controls()
+
+    def closeEvent(self, event: QCloseEvent):
+        self._save()
+        if self.job:
+            self.closing = True
+            self._stop()
+            event.ignore()
+        else:
+            event.accept()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="AETV BBFM Station")
+    parser.add_argument("--model-dir")
+    parser.add_argument("--port")
+    parser.add_argument("--smoke", action="store_true", help="Create the window without opening radio or audio streams")
+    args = parser.parse_args(argv)
+    app = QApplication([])
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    overrides = {key: value for key, value in vars(args).items() if value and key != "smoke"}
+    if args.smoke:
+        QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    window = Window(overrides=overrides)
+    window.show()
+    if args.smoke:
+        app.processEvents()
+        return 0
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

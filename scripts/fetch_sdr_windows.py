@@ -31,9 +31,15 @@ def fetch(entry):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--rtl-only", action="store_true", help="stage just RTL-SDR and its USB tools")
     args = parser.parse_args()
     manifest = Path(__file__).with_name("sdr_windows_dependencies.json")
     entries = json.loads(manifest.read_text(encoding="utf-8"))
+    if args.rtl_only:
+        names = {"rtl-sdr", "zadig", "rtl-sdr-license", "zadig-license", "libwdi-license",
+                 "libusb-license", "rtl-sdr-source", "zadig-source", "msys2-libusb-1.0.30-1",
+                 "msys2-libusb-1.0.30-1-source"}
+        entries = [entry for entry in entries if entry["name"] in names]
     for entry in entries:
         data = fetch(entry)
         if "members" in entry:
@@ -61,7 +67,10 @@ def main():
     # Windows resolves a DLL basename once per process. Both native backends
     # must use the same libusb, including HackRF's 1.0.30 raw-I/O API exports.
     usb = (args.output / "runtime/hackrf/libusb-1.0.dll").read_bytes()
-    (args.output / "runtime/pluto/libusb-1.0.dll").write_bytes(usb)
+    if args.rtl_only:
+        (args.output / "runtime/rtlsdr/libusb-1.0.dll").write_bytes(usb)
+    else:
+        (args.output / "runtime/pluto/libusb-1.0.dll").write_bytes(usb)
     (args.output / "dependencies.json").write_text(
         manifest.read_text(encoding="utf-8"), encoding="utf-8"
     )
