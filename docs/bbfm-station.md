@@ -101,6 +101,8 @@ synthesis, and the published 2,400-symbol/s real single-carrier modem at
 zero-Hz center. This is the public `dr-bbfm` reference modem geometry, distinct
 from the 4,800-symbol/s radio demonstration described in the RADE paper.
 The radio accepts 8 kHz PCM for either mode.
+When the DM32 is the receive source, RADE confirms two consecutive frame
+markers and holds the frame clock through brief fades.
 
 On a supported BK4819-equipped DM32, the station automatically enables the
 upstream RX audio filter bypass for both BBFM modes. This requires the classic

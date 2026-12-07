@@ -47,7 +47,7 @@ jobs:
             python -m pip install 'onnxruntime>=1.20,<1.24'
           fi
           python -m aetv.bbfm_station_gui --smoke
-          python -m pytest -q tests/test_bbfm.py tests/test_bbfm_station.py tests/test_bbfm_station_gui.py tests/test_bbfm_pilot_mmse.py tests/test_bbfm_setup.py
+          python -m pytest -q tests/test_bbfm.py tests/test_bbfm_rade.py tests/test_bbfm_station.py tests/test_bbfm_station_gui.py tests/test_bbfm_pilot_mmse.py tests/test_bbfm_setup.py
           (cd "$RUNNER_TEMP" && python -c 'from aetv.bbfm_firmware import verified_image; verified_image()')
       - name: Package the station kits
         run: |
