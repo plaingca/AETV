@@ -534,7 +534,8 @@ class Station:
 
     def _receive(self, settings, mode, chunks, report, *, bypass=False, on_burst_end=None):
         if settings.mode == "rade":
-            yield from mode.receive(chunks, report, on_burst_end=on_burst_end)
+            yield from mode.receive(chunks, report, on_burst_end=on_burst_end,
+                                    pcm_tracking=settings.rx_source == "dm32")
         else:
             mode.reset()
             mmse = settings.rx_source == "dm32" and settings.dm32_pilot_mmse and not bypass

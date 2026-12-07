@@ -352,7 +352,8 @@ def listen_on_cable(monkeypatch):
         def reset(self):
             pass
 
-        def receive(self, chunks, report, *, on_burst_end=None):
+        def receive(self, chunks, report, *, on_burst_end=None, pcm_tracking=False):
+            assert pcm_tracking == (report is not None)
             for _ in chunks:
                 pass
             return iter(())

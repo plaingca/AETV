@@ -12,6 +12,7 @@ from numpy.ctypeslib import ndpointer
 
 from .audio_io import StreamResampler
 from .bbfm_inference import _digest
+from .bbfm_rade_sync import PcmFrameTracker
 
 LMR60_SHA256 = "5cd7c7bbfc656a35ae0ab9a49c0b36fd898ec69628c95d46fba1087eb6043cb1"
 RADE_SOURCE = "a8f934f6e1e5dfd35f15da59eed381a4dd987b97"
@@ -19,6 +20,7 @@ FEATURES = 20
 SAMPLES = 160
 FRAMES = 4
 LATENTS = 80
+_CABLE_GAP = object()
 
 
 def _native_library(folder):
@@ -132,82 +134,100 @@ class RadeMode:
             tail = resample(np.zeros(2 * tx.nin))
             yield np.rint(np.clip(.5 * tail, -1, 1) * 127).astype(np.int8).tobytes()
 
-    def receive(self, chunks, report, *, on_burst_end=None):
+    def _iter_stock_frames(self, chunks):
         rx = self.modem_type(Rs=2400, Fs=9600, fcentreHz=0)
         resample = StreamResampler(6, 5)
-        audio_up = StreamResampler(3, 1)
         pending = np.empty(0, np.complex64)
+        good = 0
+        acquired = False
+        for chunk in chunks:
+            if chunk is None:
+                if acquired:
+                    yield _CABLE_GAP
+                rx = self.modem_type(Rs=2400, Fs=9600, fcentreHz=0)
+                resample = StreamResampler(6, 5)
+                pending = np.empty(0, np.complex64)
+                good = 0
+                acquired = False
+                continue
+            pcm = np.frombuffer(chunk, np.int8) / 127.
+            pending = np.concatenate((pending, resample(pcm).astype(np.complex64)))
+            while len(pending) >= rx.nin:
+                count = rx.nin
+                latents = rx.rx(pending[:count])
+                pending = pending[count:]
+                if rx.state != "sync":
+                    if acquired:
+                        yield None
+                    good = 0
+                    acquired = False
+                    continue
+                if not acquired:
+                    good = good + 1 if rx.bad_fs == 0 else 0
+                    if good < 3:
+                        continue
+                    acquired = True
+                yield rx.g * latents.real
+
+    def _iter_pcm_frames(self, chunks):
+        modem = self.modem_type(Rs=2400, Fs=9600, fcentreHz=0)
+        tracker = PcmFrameTracker(modem)
+        active = False
+        for chunk in chunks:
+            if chunk is None:
+                if active:
+                    yield _CABLE_GAP
+                tracker = PcmFrameTracker(modem)
+                active = False
+                continue
+            for frame in tracker.push(chunk):
+                active = frame is not None
+                yield frame
+
+    def receive(self, chunks, report, *, on_burst_end=None, pcm_tracking=False):
+        frames = self._iter_pcm_frames(chunks) if pcm_tracking else self._iter_stock_frames(chunks)
+        audio_up = StreamResampler(3, 1)
         initial = []
         fargan = None
-        good = frames = 0
-        acquired = False
+        count = 0
         try:
             with self.torch.inference_mode():
                 self._reset_network()
-                for chunk in chunks:
-                    if chunk is None:
-                        if acquired and on_burst_end is not None:
+                for latents in frames:
+                    if latents is None or latents is _CABLE_GAP:
+                        if on_burst_end is not None:
                             on_burst_end()
-                        rx = self.modem_type(Rs=2400, Fs=9600, fcentreHz=0)
-                        resample = StreamResampler(6, 5)
-                        pending = np.empty(0, np.complex64)
-                        good = 0
-                        acquired = False
-                        initial.clear()
                         self._reset_network()
                         if fargan:
                             self.lib.station_free_synthesizer(fargan)
                             fargan = None
                         audio_up = StreamResampler(3, 1)
+                        initial.clear()
+                        if latents is None:
+                            report(f"Searching · {count} RADE frames")
                         continue
-                    pcm = np.frombuffer(chunk, np.int8) / 127.
-                    pcm = resample(pcm).astype(np.complex64)
-                    pending = np.concatenate((pending, pcm))
-                    while len(pending) >= rx.nin:
-                        count = rx.nin
-                        latents = rx.rx(pending[:count])
-                        pending = pending[count:]
-                        if rx.state != "sync":
-                            if acquired:
-                                if on_burst_end is not None:
-                                    on_burst_end()
-                                self._reset_network()
-                                if fargan:
-                                    self.lib.station_free_synthesizer(fargan)
-                                    fargan = None
-                                audio_up = StreamResampler(3, 1)
+                    x = np.ascontiguousarray(latents, dtype=np.float32).reshape(1, 1, LATENTS)
+                    features = self.network(self.torch.from_numpy(x)).numpy()[0]
+                    output = []
+                    for feature in features:
+                        feature = np.ascontiguousarray(feature)
+                        if fargan is None:
+                            initial.append(feature)
+                            if len(initial) == 5:
+                                fargan = self.lib.station_synthesizer(np.concatenate(initial))
+                                if not fargan:
+                                    raise OSError("Opus could not initialize FARGAN synthesis.")
                                 initial.clear()
-                                report(f"Searching · {frames} RADE frames")
-                            good = 0
-                            acquired = False
                             continue
-                        if not acquired:
-                            good = good + 1 if rx.bad_fs == 0 else 0
-                            if good < 3:
-                                continue
-                            acquired = True
-                        x = np.ascontiguousarray(rx.g * latents.real, dtype=np.float32).reshape(1, 1, LATENTS)
-                        features = self.network(self.torch.from_numpy(x)).numpy()[0]
-                        output = []
-                        for feature in features:
-                            feature = np.ascontiguousarray(feature)
-                            if fargan is None:
-                                initial.append(feature)
-                                if len(initial) == 5:
-                                    fargan = self.lib.station_synthesizer(np.concatenate(initial))
-                                    if not fargan:
-                                        raise OSError("Opus could not initialize FARGAN synthesis.")
-                                    initial.clear()
-                                continue
-                            pcm16 = np.empty(SAMPLES, np.float32)
-                            self.lib.station_synthesize(fargan, feature, pcm16)
-                            output.append(pcm16)
-                        if output:
-                            pcm48 = audio_up(np.concatenate(output))
-                            yield np.clip(pcm48, -1., 1.).astype(np.float32)
-                        frames += 1
-                        if frames == 1 or frames % 12 == 0:
-                            report(f"Locked · {frames} RADE frames")
+                        pcm16 = np.empty(SAMPLES, np.float32)
+                        self.lib.station_synthesize(fargan, feature, pcm16)
+                        output.append(pcm16)
+                    if output:
+                        pcm48 = audio_up(np.concatenate(output))
+                        yield np.clip(pcm48, -1., 1.).astype(np.float32)
+                    count += 1
+                    if count == 1 or count % 12 == 0:
+                        report(f"Locked · {count} RADE frames")
         finally:
             if fargan:
                 self.lib.station_free_synthesizer(fargan)
