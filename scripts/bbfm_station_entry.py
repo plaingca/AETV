@@ -27,6 +27,7 @@ if __name__ == "__main__":
             import onnxruntime as ort
             import sounddevice
             from aetv.bbfm_inference import check_bundle
+            from aetv.bbfm_serial import BLOCK as DM32_BLOCK
             from aetv.bbfm_station import Station, StationSettings
             from aetv.ffmpeg import ffmpeg_executable
             from aetv.sdr import rtl_executable
@@ -50,12 +51,20 @@ if __name__ == "__main__":
                 folder = ensure_model(mode)
                 if mode == "kvae":
                     check_bundle(folder, verify=True)
-                settings = StationSettings(str(folder), mode=mode, compute=args.compute)
+                settings = StationSettings(str(folder), mode=mode, compute=args.compute, rx_source="dm32")
                 report[mode] = station.test(settings)
                 if mode == "rade":
-                    chunks = station._mode(settings, True).transmit([np.zeros(9600, np.float32)])
-                    if not sum(map(len, chunks)):
+                    pcm = b"".join(station._mode(settings, True).transmit([np.zeros(9600, np.float32)]))
+                    if not pcm:
                         raise RuntimeError("Empty RADE transmission in memory")
+                    pcm += bytes(DM32_BLOCK)
+                    blocks = (pcm[start:start + DM32_BLOCK] for start in range(0, len(pcm), DM32_BLOCK))
+                    received = sum(audio.size for audio in station.listen(
+                        settings, lambda: False, lambda _: None, lambda _: None, pcm=blocks
+                    ))
+                    if received < 9600:
+                        raise RuntimeError("Packaged RADE DM32 PCM loopback returned incomplete audio")
+                    report["rade_dm32_loopback_samples"] = received
         except Exception:
             report["error"] = traceback.format_exc()
         args.verify_package.write_text(json.dumps(report, indent=2), encoding="utf-8")
