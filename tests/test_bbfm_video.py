@@ -217,8 +217,8 @@ def test_cli_video_encode_decode_roundtrip(monkeypatch, tmp_path):
 
 def test_station_and_models_h3video_integration(monkeypatch, tmp_path):
     assert bbfm_models.folder_name("h3video") == "h3-bbfm-video"
-    with pytest.raises(ValueError, match="local checkpoint"):
-        bbfm_models.ensure_model("h3video")
+    name, size, digest = bbfm_models.bundle("h3video")
+    assert name == "h3-bbfm-video-onnx.zip" and size > 0 and len(digest) == 64
 
     dummy = _DummyVideoCodec()
     bench = station.Station()
@@ -264,7 +264,7 @@ def test_gui_h3video_mode_and_display(monkeypatch, tmp_path):
     try:
         assert window.mode.currentData() == "h3video"
         assert not window.video_display.isHidden()
-        assert not window.download.isEnabled()
+        assert window.download.isEnabled()
         assert window.keyer_label.text() == "Video keyer"
 
         gop = np.full((VIDEO_GOP_FRAMES, VIDEO_HEIGHT, VIDEO_WIDTH, 3), 120, dtype=np.uint8)

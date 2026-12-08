@@ -14,10 +14,11 @@ import zipfile
 from .codec import model_cache_dir
 from .tls import download_ssl_context
 
-REVISION = "c7c11ff68ac7da24f9e1d9df1eff529936bcadde"
+REVISION = "86321a69aed89fe17a97082687b9c0789cf1da47"
 BASE = f"https://huggingface.co/AETV/BBFM-Station/resolve/{REVISION}"
 BUNDLES = {
     "kvae": ("kvae-bbfm-onnx.zip", 642487235, "5e55083e8c5b928fbb15b673f101457d8eb14b3730bba062e19f7d629bb6a7ad"),
+    "h3video": ("h3-bbfm-video-onnx.zip", 1674291255, "9551ae385a38f064dc7efb92c0302fea3bf09b04654865a28b1819ab5b983fce"),
     "windows": ("rade-lmr60-windows-x64.zip", 14495996, "11a6e81735b8607bbe5f149d686a5fa043bb56dbb1b8b262d4138247775f7531"),
     "linux": ("rade-lmr60-linux-x64.zip", 14527829, "b5ce08ae6aee2fc79e9e7262f2b552d5307d3ba2a5912d2539f505627d19b02a"),
 }
@@ -54,9 +55,7 @@ def cache_path(mode):
 
 
 def bundle(mode):
-    if mode == "h3video":
-        raise ValueError("H3 Video uses a local ONNX bundle folder or local checkpoint. Select it in Setup → Models.")
-    if mode == "kvae":
+    if mode in ("kvae", "h3video"):
         return BUNDLES[mode]
     if mode == "rade" and sys.platform in ("win32", "linux") and platform.machine().lower() in ("amd64", "x86_64"):
         return BUNDLES["windows" if sys.platform == "win32" else "linux"]

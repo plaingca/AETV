@@ -472,7 +472,7 @@ class Window(QMainWindow):
                     self.h3_vae_dir.setText(default_vae)
         self.model_dir.setText(saved)
         self._controls()
-        if self.auto_models and self.model_mode != "h3video":
+        if self.auto_models:
             QTimer.singleShot(0, self._maybe_models)
 
     def _maybe_models(self):
@@ -699,7 +699,7 @@ class Window(QMainWindow):
         self.file_name.setPlaceholderText("Choose a video file" if is_video else "Choose an audio or video file")
         from .bbfm_video_onnx import is_video_onnx_bundle
         uses_video_onnx = is_video and is_video_onnx_bundle(self.model_dir.text().strip())
-        self.download.setEnabled(not busy and self.model_mode != "h3video")
+        self.download.setEnabled(not busy)
         self.h3_vae_dir.setEnabled(not busy and is_video and not uses_video_onnx)
         self.choose_vae.setEnabled(not busy and is_video and not uses_video_onnx)
         self.camera_index.setEnabled(not busy and is_video)
