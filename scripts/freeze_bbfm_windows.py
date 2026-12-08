@@ -31,6 +31,8 @@ def main():
         "--paths", str(ROOT), "--specpath", str(build / "spec"), "--workpath", str(build / "work"),
         "--distpath", str(build / "dist"), "--runtime-hook", str(ROOT / "scripts/pyi_rth_sdr.py"),
         "--collect-binaries", "onnxruntime", "--hidden-import", "matplotlib.pyplot",
+        "--hidden-import", "aetv.bbfm_video", "--hidden-import", "aetv.bbfm_video_onnx",
+        "--hidden-import", "cv2",
         "--exclude-module", "tkinter", "--exclude-module", "imageio_ffmpeg",
         "--exclude-module", "aetv.bbfm_audio", "--exclude-module", "aetv.bbfm_refine",
         "--add-data", f"{ROOT / 'aetv/bbfm_latents.npz'};aetv",

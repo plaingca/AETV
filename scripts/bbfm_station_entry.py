@@ -22,6 +22,7 @@ if __name__ == "__main__":
         report = {}
         try:
             import adi
+            import cv2
             import iio
             import numpy as np
             import onnxruntime as ort
@@ -29,11 +30,19 @@ if __name__ == "__main__":
             from aetv.bbfm_inference import check_bundle
             from aetv.bbfm_serial import BLOCK as DM32_BLOCK
             from aetv.bbfm_station import Station, StationSettings
+            from aetv.bbfm_video import VideoReceiver, VideoTransmitter
+            from aetv.bbfm_video_onnx import OnnxH3VideoCodec
             from aetv.ffmpeg import ffmpeg_executable
             from aetv.sdr import rtl_executable
 
             from aetv.bbfm_firmware import check_radio, verified_image
             from aetv.bbfm_models import ensure_model
+            report["h3video_ready"] = all((
+                hasattr(cv2, "VideoCapture"),
+                callable(VideoReceiver),
+                callable(VideoTransmitter),
+                callable(OnnxH3VideoCodec),
+            ))
             report["dm32_image_bytes"] = len(verified_image())
             if args.probe_port:
                 radio = check_radio(args.probe_port)

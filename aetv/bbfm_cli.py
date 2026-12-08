@@ -115,7 +115,73 @@ def add_parser(sub):
             command.add_argument("--audio-device")
             _device(command)
             _rx_audio(command)
+    _add_video_parser(modes)
     parser.set_defaults(func=run)
+
+
+def _add_video_device(parser):
+    parser.add_argument("--checkpoint", type=Path, help="H3 BBFM adapter checkpoint (.pt)")
+    parser.add_argument("--vae-dir", type=Path, help="MiniMax H3-VisualVAE directory")
+    parser.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
+
+
+def _add_video_rx(parser):
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--rx-flat", action="store_true", help="Use flat BBFM receiver without passband EQ")
+    mode_group.add_argument("--rx-edge-eq", action="store_true", help="Estimate upper-edge correction (default)")
+    parser.add_argument("--rx-pilot-mmse", action="store_true", help="Enable pilot-based MMSE EQ for legacy DM32 RX")
+
+
+def _add_video_parser(modes):
+    video = modes.add_parser("video", help="4,800-baud H3-VisualVAE 192x108 @ 4 fps video over FM PCM")
+    sub = video.add_subparsers(dest="bbfm_video_mode", required=True)
+
+    enc = sub.add_parser("encode", help="Encode a video file to an 8 kHz signed-byte BBFM stream")
+    enc.add_argument("input", type=Path)
+    enc.add_argument("output", type=Path)
+    enc.add_argument("--drive", type=_drive, default=0.90)
+    enc.add_argument("--max-seconds", type=_seconds)
+    _add_video_device(enc)
+
+    dec = sub.add_parser("decode", help="Decode an 8 kHz signed-byte BBFM video stream to MP4")
+    dec.add_argument("input", type=Path)
+    dec.add_argument("output", type=Path)
+    _add_video_device(dec)
+    _add_video_rx(dec)
+
+    snd = sub.add_parser("send", help="Transmit H3 BBFM video via DM32 cable or PlutoSDR")
+    src = snd.add_mutually_exclusive_group(required=True)
+    src.add_argument("--input", type=Path, help="Video file")
+    src.add_argument("--camera", nargs="?", const=0, type=int, help="OpenCV camera index (default: 0)")
+    snd.add_argument("--seconds", type=_seconds, default=30, help="Capture or max stream duration")
+    snd.add_argument("--drive", type=_drive, default=0.90)
+    snd.add_argument("--tx-source", choices=("dm32", "pluto"), default="dm32")
+    snd.add_argument("--port", help="DM32 serial port")
+    snd.add_argument("--tx-peak", type=int, default=25000)
+    snd.add_argument("--wait", type=_seconds, default=30)
+    snd.add_argument("--auto-key-hz", type=int, help="Exact simplex frequency in Hz for DM32 auto-keying")
+    snd.add_argument("--frequency-hz", type=int, default=0, help="Transmit frequency in Hz (Pluto/DM32)")
+    snd.add_argument("--pluto-uri", default="ip:192.168.2.1")
+    snd.add_argument("--pluto-tx-gain", type=float, default=-65.0)
+    snd.add_argument("--pluto-tx-correction", type=int, default=0)
+    snd.add_argument("--allow-rf", action="store_true", required=True)
+    _add_video_device(snd)
+
+    rcv = sub.add_parser("receive", help="Receive H3 BBFM video via DM32, RTL-SDR, or PlutoSDR")
+    rcv.add_argument("--out", type=Path, required=True)
+    rcv.add_argument("--seconds", type=_seconds, default=30)
+    rcv.add_argument("--save-pcm", type=Path, help="Optional raw 8 kHz signed-byte capture output")
+    rcv.add_argument("--rx-source", choices=("dm32", "rtl", "pluto"), default="dm32")
+    rcv.add_argument("--port", help="DM32 serial port")
+    rcv.add_argument("--gain", type=int, default=1)
+    rcv.add_argument("--frequency-hz", type=int, default=0)
+    rcv.add_argument("--rtl-serial", default="0")
+    rcv.add_argument("--rtl-gain", type=float, default=20.0)
+    rcv.add_argument("--rtl-ppm", type=float, default=0.0)
+    rcv.add_argument("--pluto-uri", default="ip:192.168.2.1")
+    rcv.add_argument("--pluto-rx-gain", type=float, default=40.0)
+    _add_video_device(rcv)
+    _add_video_rx(rcv)
 
 
 def codec_for(args, *, receive=False):
@@ -281,9 +347,182 @@ def _arm():
     print("Hold the radio's SK1 side key until the stream finishes.", file=sys.stderr, flush=True)
 
 
+def _video_codec_for(args):
+    from .bbfm_video import load_video_codec
+
+    return load_video_codec(
+        checkpoint=getattr(args, "checkpoint", None),
+        vae_dir=getattr(args, "vae_dir", None),
+        device=getattr(args, "device", "auto"),
+    )
+
+
+def _video_receiver_for(args):
+    from .bbfm_video import VideoReceiver
+
+    rx_mode = "flat" if getattr(args, "rx_flat", False) else "edge"
+    return VideoReceiver(mode=rx_mode, pilot_mmse=getattr(args, "rx_pilot_mmse", False))
+
+
+def _run_video(args):
+    import time
+    from .bbfm_video import (
+        decode_video_stream,
+        encode_video_stream,
+        iter_camera_gops,
+        iter_video_file_gops,
+        write_video_file,
+    )
+
+    sub = args.bbfm_video_mode
+    if sub == "encode":
+        codec = _video_codec_for(args)
+        gops = iter_video_file_gops(args.input, max_seconds=args.max_seconds)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        total = 0
+        with args.output.open("wb") as f:
+            for chunk in encode_video_stream(codec, gops, drive=args.drive):
+                f.write(chunk)
+                total += len(chunk)
+        print(f"Encoded BBFM H3 video stream -> {args.output} ({total} samples @ {bbfm.RATE} Hz)")
+        return 0
+
+    if sub == "decode":
+        codec = _video_codec_for(args)
+        receiver = _video_receiver_for(args)
+        frames = write_video_file(
+            args.output,
+            decode_video_stream(codec, file_chunks(args.input), receiver),
+        )
+        print(f"Decoded {frames} frames -> {args.output} ({receiver.stats})")
+        return 0
+
+    if sub == "send":
+        freq_hz = args.auto_key_hz or args.frequency_hz
+        codec = _video_codec_for(args)
+        if args.camera is not None:
+            gops = iter_camera_gops(args.camera, max_seconds=args.seconds)
+        else:
+            gops = iter_video_file_gops(args.input, max_seconds=args.seconds)
+        wire = encode_video_stream(codec, gops, drive=args.drive)
+
+        if args.tx_source == "pluto":
+            if not freq_hz:
+                raise ValueError("Pluto transmit requires --frequency-hz")
+            from .bbfm_station import StationSettings, _pluto_tx
+
+            settings = StationSettings(
+                model_dir="",
+                tx_source="pluto",
+                frequency_hz=freq_hz,
+                pluto_uri=args.pluto_uri,
+                pluto_tx_gain=args.pluto_tx_gain,
+                pluto_tx_correction=args.pluto_tx_correction,
+            )
+            with buffered_tx(wire) as q:
+                sent = _pluto_tx(q, settings, lambda: False, lambda msg: print(msg, file=sys.stderr))
+            print(f"Sent {sent} BBFM H3 video samples via PlutoSDR")
+            return 0
+
+        if not args.port:
+            raise ValueError("DM32 transmit requires --port")
+        with _attached(args) as port:
+            cable = Cable(port)
+            if not cable.tx_ram_supported():
+                raise OSError("Install the RadioFoundry BBFM TX RAM firmware before transmitting.")
+            if freq_hz:
+                cable.tune(freq_hz, transmit=True)
+            automatic = args.auto_key_hz is not None
+            duration_ms = min(TIMED_TX_MAX_MS, math.ceil(1000 * args.seconds) + 2000) if automatic else None
+            with ExitStack() as stack:
+                if automatic:
+                    wire = stack.enter_context(buffered_tx(wire))
+                stack.enter_context(
+                    cable.session(
+                        tx_peak=args.tx_peak,
+                        wait=args.wait,
+                        armed=None if automatic else _arm,
+                        auto_hz=args.auto_key_hz,
+                        duration_ms=duration_ms,
+                    )
+                )
+                if not automatic:
+                    wire = stack.enter_context(buffered_tx(wire, prime=False))
+                sent = cable.send(wire)
+        print(f"Sent {sent} BBFM H3 video samples via DM32")
+        return 0
+
+    if sub == "receive":
+        from .bbfm_station import StationSettings, _dm32_pcm, _pluto_pcm, _rtl_pcm
+
+        codec = _video_codec_for(args)
+        receiver = _video_receiver_for(args)
+        deadline = time.monotonic() + float(args.seconds)
+        stopped = lambda: time.monotonic() >= deadline
+        notify = lambda msg: print(msg, file=sys.stderr)
+
+        if args.rx_source == "dm32":
+            if not args.port:
+                raise ValueError("DM32 receive requires --port")
+            settings = StationSettings(
+                model_dir="",
+                rx_source="dm32",
+                port=args.port,
+                frequency_hz=args.frequency_hz,
+                radio_gain=args.gain,
+            )
+            raw_chunks = _dm32_pcm(settings, stopped, notify)
+        elif args.rx_source == "rtl":
+            if args.frequency_hz < 24_000_000:
+                raise ValueError("RTL-SDR receive requires --frequency-hz >= 24000000")
+            settings = StationSettings(
+                model_dir="",
+                rx_source="rtl",
+                frequency_hz=args.frequency_hz,
+                rtl_serial=args.rtl_serial,
+                rtl_gain=args.rtl_gain,
+                rtl_ppm=args.rtl_ppm,
+            )
+            raw_chunks = _rtl_pcm(settings, stopped, notify)
+        else:
+            if not args.frequency_hz:
+                raise ValueError("Pluto receive requires --frequency-hz")
+            settings = StationSettings(
+                model_dir="",
+                rx_source="pluto",
+                frequency_hz=args.frequency_hz,
+                pluto_uri=args.pluto_uri,
+                pluto_rx_gain=args.pluto_rx_gain,
+            )
+            raw_chunks = _pluto_pcm(settings, stopped, notify, None)
+
+        def tee_pcm():
+            if args.save_pcm:
+                args.save_pcm.parent.mkdir(parents=True, exist_ok=True)
+                with args.save_pcm.open("wb") as f:
+                    for chunk in raw_chunks:
+                        if chunk is not None:
+                            f.write(chunk)
+                        yield chunk
+            else:
+                yield from raw_chunks
+
+        decoded_gops = list(decode_video_stream(codec, tee_pcm(), receiver))
+        if not decoded_gops:
+            print(f"BBFM video receive ended with 0 decoded GOPs ({receiver.stats})", file=sys.stderr)
+            return 1
+        frames = write_video_file(args.out, decoded_gops)
+        print(f"Received {frames} frames -> {args.out} ({receiver.stats})")
+        return 0
+
+    raise ValueError(f"Unknown BBFM video mode: {sub}")
+
+
 def run(args):
     mode = args.bbfm_mode
     try:
+        if mode == "video":
+            return _run_video(args)
         protection = protection_for(args)
         if mode == "encode":
             codec = codec_for(args)

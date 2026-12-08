@@ -70,6 +70,8 @@ class StationSettings:
     pluto_rx_gain: float = 40.
     pluto_tx_gain: float = -65.
     pluto_tx_correction: int = 0
+    h3_vae_dir: str = ""
+    camera_index: int = 0
 
 
 class ReceiveMonitor:
@@ -515,7 +517,8 @@ class Station:
 
     def _load_mode(self, settings, encode):
         # Only active models are cached so switching runtime or bundle frees device resources.
-        key = (settings.mode, str(Path(settings.model_dir).resolve()), settings.compute)
+        model_key = str(Path(settings.model_dir).resolve()) if settings.model_dir else ""
+        key = (settings.mode, model_key, settings.compute, settings.h3_vae_dir)
         if key not in self._models:
             self._models = {key: {}}
         models = self._models[key]
@@ -523,6 +526,18 @@ class Station:
             if settings.mode == "rade":
                 from .bbfm_rade import RadeMode
                 models[encode] = RadeMode(settings.model_dir, encode=encode)
+            elif settings.mode == "h3video":
+                from .bbfm_video import load_video_codec
+                codec = load_video_codec(
+                    checkpoint=settings.model_dir or None,
+                    vae_dir=settings.h3_vae_dir or None,
+                    device=settings.compute,
+                    encode=encode,
+                )
+                if getattr(codec, "encode_mode", None) is None:
+                    models[True] = models[False] = codec
+                else:
+                    models[encode] = codec
             else:
                 models[encode] = OnnxKVAE(settings.model_dir, settings.compute, encode=encode)
         return models[encode]
@@ -532,10 +547,33 @@ class Station:
         mode = self._mode(settings, False)
         return mode.provider
 
-    def _receive(self, settings, mode, chunks, report, *, bypass=False, on_burst_end=None):
+    def _receive(self, settings, mode, chunks, report, *, bypass=False, on_burst_end=None, on_frame=None):
         if settings.mode == "rade":
             yield from mode.receive(chunks, report, on_burst_end=on_burst_end,
                                     pcm_tracking=settings.rx_source == "dm32")
+        elif settings.mode == "h3video":
+            from .bbfm_video import VideoReceiver, decode_video_stream
+
+            mmse = settings.rx_source == "dm32" and settings.dm32_pilot_mmse and not bypass
+            receiver = VideoReceiver(mode="edge", pilot_mmse=mmse, min_blocks=2)
+
+            def tracked():
+                last = 0.
+                for chunk in chunks:
+                    now = time.monotonic()
+                    if now - last > .25:
+                        stats = receiver.stats
+                        report(
+                            f"{stats.frames} frames   ·   {stats.erased} erased   ·   "
+                            f"{receiver.assembler.gops_emitted} GOPs   ·   {stats.cable_gaps} gaps"
+                        )
+                        last = now
+                    yield chunk
+
+            for gop in decode_video_stream(mode, tracked(), receiver, on_burst_end=on_burst_end):
+                if on_frame is not None:
+                    on_frame(gop)
+                yield gop
         else:
             mode.reset()
             mmse = settings.rx_source == "dm32" and settings.dm32_pilot_mmse and not bypass
@@ -556,11 +594,11 @@ class Station:
 
             yield from decode_stream(mode, tracked(), receiver, voice_eq=True, on_burst_end=on_burst_end)
 
-    def listen(self, settings, stopped, notify, report, *, pcm=None, playback=None):
+    def listen(self, settings, stopped, notify, report, *, pcm=None, playback=None, on_frame=None):
         mode = self._mode(settings, False)
         notify(f"Receiver ready · {mode.provider}")
         if pcm is not None:
-            yield from self._receive(settings, mode, pcm, report)
+            yield from self._receive(settings, mode, pcm, report, on_frame=on_frame)
             return
         dm32 = settings.rx_source == "dm32"
         if settings.rx_source == "rtl" and settings.frequency_hz < 24_000_000:
@@ -577,6 +615,29 @@ class Station:
             if settings.rx_source == "pluto":
                 return _pluto_pcm(settings, done, notify, self.monitor)
             return _rtl_pcm(settings, done, notify, self.monitor)
+
+        if settings.mode == "h3video":
+            with queued_pcm(source, stopped, notify, blocks=8 if dm32 else 24,
+                            check_cleanup=dm32) as chunks:
+                if dm32:
+                    try:
+                        first = next(chunks)
+                    except StopIteration:
+                        return
+                    chunks = chain((first,), chunks)
+
+                def monitored():
+                    for chunk in chunks:
+                        if self.monitor is not None and not self.monitor.rf and chunk:
+                            self.monitor.ring.write(np.frombuffer(chunk, np.int8).astype(np.float32) / 128)
+                        yield chunk
+
+                for gop in self._receive(settings, mode, monitored(), report, bypass=bypass,
+                                         on_frame=on_frame):
+                    if stopped():
+                        break
+                    yield gop
+            return
 
         # A speaker may block for several device periods. Leave cable reads
         # and decode paced by the radio and keep playback on its own clock.
@@ -623,10 +684,44 @@ class Station:
         finally:
             out.close(drain=not stopped())
 
-    def transmit_file(self, settings, path, aborted, notify):
+    def _transmit_video_file(self, settings, path, aborted, notify, *, on_frame=None):
+        from itertools import islice
+        from .bbfm_video import iter_video_file_gops
+
+        if not path.is_file():
+            raise KeyerMediaError(f"File unavailable: {path}")
+        _, seconds = _over_budget(settings.callsign)
+        notify(f"Reading video · {path.name}")
+        try:
+            gops_list = list(iter_video_file_gops(path, stopped=aborted))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise KeyerMediaError(f"Could not prepare {path.name}. {exc}") from exc
+        if aborted() or not gops_list:
+            return 0
+        limit = len(gops_list) if settings.tx_source == "pluto" else max(1, int(seconds))
+        overs = (len(gops_list) + limit - 1) // limit
+        sent = 0
+        gops_iter = iter(gops_list)
+        for index in range(overs):
+            if aborted():
+                break
+            batch = list(islice(gops_iter, limit))
+
+            def report(message):
+                progress = f" · {index + 1}/{overs}" if overs > 1 else ""
+                notify(f"{message} · {path.name}{progress}")
+
+            sent += self.transmit(
+                settings, lambda: False, aborted, report, gops=batch, on_frame=on_frame
+            )
+        return sent
+
+    def transmit_file(self, settings, path, aborted, notify, *, on_frame=None):
         if aborted():
             return 0
         path = Path(path)
+        if settings.mode == "h3video":
+            return self._transmit_video_file(settings, path, aborted, notify, on_frame=on_frame)
         _, seconds = _over_budget(settings.callsign)
         limit = int(seconds * VOICE_RATE)
         if settings.mode == "kvae":
@@ -655,7 +750,7 @@ class Station:
                 sent += self.transmit(settings, lambda: False, aborted, report, speech=blocks)
         return sent
 
-    def transmit(self, settings, released, aborted, notify, *, speech=None):
+    def transmit(self, settings, released, aborted, notify, *, speech=None, gops=None, on_frame=None):
         maximum = 6_000_000_000 if settings.tx_source == "pluto" else 1_000_000_000
         if not 0 < settings.frequency_hz <= maximum:
             raise ValueError("Enter the exact wide FM simplex frequency in MHz.")
@@ -671,30 +766,68 @@ class Station:
             mode = self._mode(settings, True)
             if aborted() or released():
                 return 0
-            source_name = "microphone" if speech is None else "audio"
-            notify(f"Buffering {source_name} · {mode.provider}")
-            if speech is None:
-                speech = _microphone(settings, lambda: released() or aborted(), max_seconds)
+            if settings.mode == "h3video":
+                from .bbfm_video import encode_video_stream, iter_camera_gops
 
-            def wire():
-                source = iter(speech)
-                try:
-                    first = next(source, None)
-                    if first is None or aborted():
-                        return
-                    if station_id:
-                        yield station_id
-                    chunks = chain((first,), source)
-                    if settings.mode == "rade":
-                        yield from mode.transmit(chunks)
-                    else:
-                        yield from encode_stream(mode, chunks, drive=.90, protection=bbfm.SPECTRAL_TIGHT_PROTECTION)
-                    if station_id:
-                        yield station_id
-                finally:
-                    close = getattr(source, "close", None)
-                    if close is not None:
-                        close()
+                source_name = "camera" if gops is None else "video"
+                notify(f"Buffering {source_name} · {mode.provider}")
+                if gops is None:
+                    gops = iter_camera_gops(
+                        settings.camera_index,
+                        max_seconds=None if pluto else max_seconds,
+                        stopped=lambda: released() or aborted(),
+                        on_frame=on_frame,
+                    )
+                    preview = gops
+                else:
+                    def _previewed(items):
+                        for item in items:
+                            if on_frame is not None:
+                                on_frame(item)
+                            yield item
+
+                    preview = _previewed(gops)
+
+                def wire():
+                    source = iter(preview)
+                    try:
+                        first = next(source, None)
+                        if first is None or aborted():
+                            return
+                        if station_id:
+                            yield station_id
+                        yield from encode_video_stream(mode, chain((first,), source), drive=0.90)
+                        if station_id:
+                            yield station_id
+                    finally:
+                        close = getattr(source, "close", None)
+                        if close is not None:
+                            close()
+            else:
+                source_name = "microphone" if speech is None else "audio"
+                notify(f"Buffering {source_name} · {mode.provider}")
+                if speech is None:
+                    speech = _microphone(settings, lambda: released() or aborted(), max_seconds)
+
+                def wire():
+                    source = iter(speech)
+                    try:
+                        first = next(source, None)
+                        if first is None or aborted():
+                            return
+                        if station_id:
+                            yield station_id
+                        chunks = chain((first,), source)
+                        if settings.mode == "rade":
+                            yield from mode.transmit(chunks)
+                        else:
+                            yield from encode_stream(mode, chunks, drive=.90, protection=bbfm.SPECTRAL_TIGHT_PROTECTION)
+                        if station_id:
+                            yield station_id
+                    finally:
+                        close = getattr(source, "close", None)
+                        if close is not None:
+                            close()
 
             with buffered_tx(wire()) as queue:
                 first = next(queue, None)

@@ -88,6 +88,11 @@ SPECTRAL_TIGHT_PROTECTION = replace(
     # Keep receivers tuned to the original compander from acquiring this profile.
     sync=.9 * np.random.default_rng(1682).permutation(np.r_[np.ones(12), -np.ones(12)]),
 )
+VIDEO_PROTECTION = replace(
+    SPECTRAL_TIGHT_PROTECTION,
+    # Orthogonal sync word separating 4 fps H3 video bursts from KVAE speech.
+    sync=.9 * np.random.default_rng(24194).permutation(np.r_[np.ones(12), -np.ones(12)]),
+)
 
 
 def _rrc():

@@ -24,7 +24,29 @@ BUNDLES = {
 
 
 def folder_name(mode):
-    return {"kvae": "kvae-bbfm-onnx", "rade": "rade-lmr60"}[mode]
+    return {"kvae": "kvae-bbfm-onnx", "rade": "rade-lmr60", "h3video": "h3-bbfm-video"}[mode]
+
+
+def local_video_model_path():
+    from .bbfm_video import DEFAULT_VIDEO_CHECKPOINT_CANDIDATES, DEFAULT_VIDEO_ONNX_CANDIDATES
+    from .bbfm_video_onnx import is_video_onnx_bundle
+
+    for candidate in DEFAULT_VIDEO_ONNX_CANDIDATES:
+        if is_video_onnx_bundle(candidate):
+            return str(candidate)
+    for candidate in DEFAULT_VIDEO_CHECKPOINT_CANDIDATES:
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
+
+def local_video_vae_path():
+    from .bbfm_video import DEFAULT_VIDEO_VAE_CANDIDATES
+
+    for candidate in DEFAULT_VIDEO_VAE_CANDIDATES:
+        if (candidate / "config.json").is_file():
+            return str(candidate)
+    return ""
 
 
 def cache_path(mode):
@@ -32,6 +54,8 @@ def cache_path(mode):
 
 
 def bundle(mode):
+    if mode == "h3video":
+        raise ValueError("H3 Video uses a local ONNX bundle folder or local checkpoint. Select it in Setup → Models.")
     if mode == "kvae":
         return BUNDLES[mode]
     if mode == "rade" and sys.platform in ("win32", "linux") and platform.machine().lower() in ("amd64", "x86_64"):

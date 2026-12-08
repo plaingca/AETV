@@ -1,13 +1,14 @@
 """Desktop controls for AETV BBFM stations."""
 
 import argparse
+from collections import deque
 import sys
 from decimal import Decimal, DecimalException
 from pathlib import Path
 from threading import Event
 
 from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
@@ -17,12 +18,18 @@ from . import bbfm_models
 from .bbfm_station import KeyerMediaError, ReceiveMonitor, Station, StationSettings
 from .gui.waterfall import Waterfall
 
-MODES = {"kvae": "KVAE-Audio · High quality", "rade": "RADE BBFM · LMR60"}
+MODES = {
+    "kvae": "KVAE-Audio · High quality",
+    "rade": "RADE BBFM · LMR60",
+    "h3video": "H3 Video · 192×108 @ 4 fps",
+}
 COMPUTE = {"auto": "Automatic (GPU preferred)", "directml": "DirectML", "cuda": "CUDA", "cpu": "CPU"}
 PROVIDER_NAMES = {
     "DmlExecutionProvider": "DirectML",
     "CUDAExecutionProvider": "NVIDIA CUDA",
     "CPUExecutionProvider": "CPU",
+    "PyTorch CUDA (bf16)": "NVIDIA CUDA (bf16)",
+    "PyTorch CPU": "CPU",
 }
 STYLE = """
 QMainWindow, QWidget#station { background:#101924; color:#e4edf3; }
@@ -82,10 +89,75 @@ def _panel(parent):
     return layout
 
 
+class VideoDisplay(QFrame):
+    """Paced 4 fps 16:9 RGB frame viewer for H3 BBFM video."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("panel")
+        self.setMinimumHeight(216)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        self.screen = QLabel("Waiting for H3 video (192×108 @ 4 fps)…", alignment=Qt.AlignmentFlag.AlignCenter)
+        self.screen.setStyleSheet("background:#0b121a; color:#8ca3b5; border-radius:4px;")
+        self.screen.setMinimumHeight(200)
+        layout.addWidget(self.screen, 1)
+        self._queue = deque(maxlen=16)
+        self._current = None
+        self._timer = QTimer(self, interval=250)
+        self._timer.timeout.connect(self._tick)
+
+    def clear(self):
+        self._timer.stop()
+        self._queue.clear()
+        self._current = None
+        self.screen.setPixmap(QPixmap())
+        self.screen.setText("Waiting for H3 video (192×108 @ 4 fps)…")
+
+    @Slot(object)
+    def enqueue_gop(self, gop):
+        if gop is None:
+            return
+        frames = gop if gop.ndim == 4 else gop[None]
+        was_empty = not self._queue and not self._timer.isActive()
+        for frame in frames:
+            self._queue.append(frame)
+        if was_empty and self._queue:
+            self._tick()
+            self._timer.start()
+        elif not self._timer.isActive() and self._queue:
+            self._timer.start()
+
+    def _tick(self):
+        if not self._queue:
+            self._timer.stop()
+            return
+        frame = self._queue.popleft()
+        h, w, _ = frame.shape
+        img = QImage(frame.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        self._current = QPixmap.fromImage(img)
+        self._render()
+
+    def _render(self):
+        if self._current is not None and not self._current.isNull():
+            scaled = self._current.scaled(
+                self.screen.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.screen.setText("")
+            self.screen.setPixmap(scaled)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._render()
+
+
 class Job(QThread):
     status = Signal(str)
     stats = Signal(str)
     failed = Signal(str)
+    frame_ready = Signal(object)
 
     def __init__(self, parent, station, action, settings, *, file_path=None):
         super().__init__(parent)
@@ -98,17 +170,22 @@ class Job(QThread):
 
     def run(self):
         try:
+            video_cb = {"on_frame": self.frame_ready.emit} if self.settings.mode == "h3video" else {}
             if self.action == "listen":
-                for _ in self.station.listen(self.settings, self.stop.is_set, self.status.emit, self.stats.emit):
+                for _ in self.station.listen(self.settings, self.stop.is_set, self.status.emit, self.stats.emit,
+                                             **video_cb):
                     pass
             elif self.action == "talk":
                 if self.file_path is None:
-                    count = self.station.transmit(self.settings, self.release.is_set, self.stop.is_set, self.status.emit)
+                    count = self.station.transmit(self.settings, self.release.is_set, self.stop.is_set,
+                                                  self.status.emit, **video_cb)
                 else:
-                    count = self.station.transmit_file(self.settings, self.file_path, self.stop.is_set, self.status.emit)
+                    count = self.station.transmit_file(self.settings, self.file_path, self.stop.is_set,
+                                                       self.status.emit, **video_cb)
                 if not self.stop.is_set():
+                    noun = "video" if self.settings.mode == "h3video" else "audio"
                     self.status.emit(f"Over complete · {count / 8000:.1f} s on the modem" if count else
-                                     "Over ended · No audio sent")
+                                     f"Over ended · No {noun} sent")
             else:
                 provider = self.station.test(self.settings)
                 if not self.stop.is_set():
@@ -217,11 +294,15 @@ class Window(QMainWindow):
         self.file_name.setAccessibleName("Voice keyer file")
         self.send_file = QPushButton("Send file")
         self.send_file.clicked.connect(self._key_file)
-        operating_layout.addWidget(_row(QLabel("Voice keyer"), self.file_name, self.choose_file, self.send_file))
+        self.keyer_label = QLabel("Voice keyer")
+        operating_layout.addWidget(_row(self.keyer_label, self.file_name, self.choose_file, self.send_file))
         self.guide = QLabel(
             "The station tunes the DM32. Select wide FM simplex and the lowest power for TX.",
             objectName="muted", wordWrap=True)
         operating_layout.addWidget(self.guide)
+        self.video_display = VideoDisplay()
+        self.video_display.hide()
+        operating_layout.addWidget(self.video_display)
         signal_line = QHBoxLayout()
         self.waterfall_label = QLabel()
         signal_line.addWidget(self.waterfall_label)
@@ -248,6 +329,10 @@ class Window(QMainWindow):
         self.choose = QPushButton("Browse…")
         self.choose.clicked.connect(self._choose_models)
         models.addRow("Models", _row(self.model_dir, self.choose))
+        self.h3_vae_dir = _line("Default H3-VisualVAE directory")
+        self.choose_vae = QPushButton("Browse…")
+        self.choose_vae.clicked.connect(self._choose_vae)
+        models.addRow("H3-VisualVAE", _row(self.h3_vae_dir, self.choose_vae))
         compute = dict(COMPUTE)
         if getattr(sys, "frozen", False) and sys.platform == "win32":
             compute.pop("cuda")
@@ -274,13 +359,15 @@ class Window(QMainWindow):
         self.speaker = QComboBox()
         devices.addRow("Microphone", self.mic)
         devices.addRow("Speakers", self.speaker)
+        self.camera_index = QSpinBox(minimum=0, maximum=16)
+        devices.addRow("Camera index", self.camera_index)
         self.callsign = _line("Optional Morse identification")
         self.callsign.setMaxLength(12)
         devices.addRow("Call sign", self.callsign)
         self.radio_gain = QSpinBox(minimum=1, maximum=32)
         self.tx_peak = QSpinBox(minimum=1, maximum=32768)
         devices.addRow("DM32 RX gain / TX peak", _row(self.radio_gain, self.tx_peak))
-        self.dm32_pilot_mmse = QCheckBox("Use pilot-based MMSE for KVAE")
+        self.dm32_pilot_mmse = QCheckBox("Use pilot-based MMSE for KVAE / H3 Video")
         devices.addRow("DM32 RX equalizer", self.dm32_pilot_mmse)
         self.rtl_gain = QDoubleSpinBox(minimum=0., maximum=49.6, decimals=1, suffix=" dB")
         self.rtl_ppm = QDoubleSpinBox(minimum=-150., maximum=150., decimals=1, suffix=" ppm")
@@ -318,7 +405,7 @@ class Window(QMainWindow):
             control = getattr(self, name)
             control.setCurrentIndex(max(0, control.findData(overrides.get(name, self.config.value(name, default)))))
         for name, default in (("frequency", ""), ("tx_frequency", ""), ("rtl_serial", "0"), ("callsign", ""),
-                              ("pluto_uri", "ip:192.168.2.1")):
+                              ("pluto_uri", "ip:192.168.2.1"), ("h3_vae_dir", "")):
             getattr(self, name).setText(str(overrides.get(name, self.config.value(name, default))))
         self._port_override = overrides.get("port", self.config.value("port", ""))
         self._mic_device = self.config.value("mic", None)
@@ -326,7 +413,7 @@ class Window(QMainWindow):
         for name, default, convert in (("radio_gain", 1, int), ("tx_peak", 25000, int),
                                        ("rtl_gain", 20., float), ("rtl_ppm", 0., float),
                                        ("pluto_rx_gain", 40., float), ("pluto_tx_gain", -65., float),
-                                       ("pluto_tx_correction", 0, int)):
+                                       ("pluto_tx_correction", 0, int), ("camera_index", 0, int)):
             getattr(self, name).setValue(self.config.value(name, default, type=convert))
         self.dm32_pilot_mmse.setChecked(self.config.value("dm32_pilot_mmse", False, type=bool))
         self.latch.setChecked(self.config.value("latch", False, type=bool))
@@ -375,9 +462,17 @@ class Window(QMainWindow):
         saved = self.config.value(f"models/{self.model_mode}", "")
         if folder.is_dir() and (not saved or (frozen and not Path(saved).is_dir())):
             saved = str(folder)
+        if self.model_mode == "h3video":
+            if not saved:
+                saved = bbfm_models.local_video_model_path()
+            from .bbfm_video_onnx import is_video_onnx_bundle
+            if not self.h3_vae_dir.text().strip() and not is_video_onnx_bundle(saved):
+                default_vae = bbfm_models.local_video_vae_path()
+                if default_vae:
+                    self.h3_vae_dir.setText(default_vae)
         self.model_dir.setText(saved)
         self._controls()
-        if self.auto_models:
+        if self.auto_models and self.model_mode != "h3video":
             QTimer.singleShot(0, self._maybe_models)
 
     def _maybe_models(self):
@@ -449,9 +544,16 @@ class Window(QMainWindow):
             self.close()
 
     def _choose_models(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select BBFM model folder", self.model_dir.text())
+        title = "Select H3 Video ONNX bundle or checkpoint folder" if self.model_mode == "h3video" else "Select BBFM model folder"
+        folder = QFileDialog.getExistingDirectory(self, title, self.model_dir.text())
         if folder:
             self.model_dir.setText(folder)
+            self._controls()
+
+    def _choose_vae(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select MiniMax H3-VisualVAE directory", self.h3_vae_dir.text())
+        if folder:
+            self.h3_vae_dir.setText(folder)
 
     def _set_keyer_file(self, path):
         self.keyer_path = Path(path) if path else None
@@ -460,10 +562,14 @@ class Window(QMainWindow):
         self._controls()
 
     def _choose_file(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Choose voice keyer file", str(self.keyer_path or ""),
-            "Audio and video (*.wav *.flac *.mp3 *.ogg *.opus *.m4a *.aac *.aif *.aiff "
-            "*.mp4 *.mkv *.mov *.webm *.avi *.m4v *.wmv *.wma);;All files (*)")
+        if self.mode.currentData() == "h3video":
+            title = "Choose video file"
+            filters = "Video files (*.mp4 *.mkv *.mov *.webm *.avi *.m4v *.wmv);;All files (*)"
+        else:
+            title = "Choose voice keyer file"
+            filters = ("Audio and video (*.wav *.flac *.mp3 *.ogg *.opus *.m4a *.aac *.aif *.aiff "
+                       "*.mp4 *.mkv *.mov *.webm *.avi *.m4v *.wmv *.wma);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, title, str(self.keyer_path or ""), filters)
         if path:
             self._set_keyer_file(path)
             self.config.setValue("keyer_file", path)
@@ -487,9 +593,10 @@ class Window(QMainWindow):
     def _save(self):
         for name in ("mode", "rx_source", "tx_source", "compute", "mic", "speaker"):
             self.config.setValue(name, getattr(self, name).currentData())
-        for name in ("frequency", "tx_frequency", "rtl_serial", "callsign", "pluto_uri"):
+        for name in ("frequency", "tx_frequency", "rtl_serial", "callsign", "pluto_uri", "h3_vae_dir"):
             self.config.setValue(name, getattr(self, name).text().strip())
-        for name in ("radio_gain", "tx_peak", "rtl_gain", "rtl_ppm", "pluto_rx_gain", "pluto_tx_gain", "pluto_tx_correction"):
+        for name in ("radio_gain", "tx_peak", "rtl_gain", "rtl_ppm", "pluto_rx_gain", "pluto_tx_gain",
+                     "pluto_tx_correction", "camera_index"):
             self.config.setValue(name, getattr(self, name).value())
         self.config.setValue("dm32_pilot_mmse", self.dm32_pilot_mmse.isChecked())
         self.config.setValue("latch", self.latch.isChecked())
@@ -514,10 +621,18 @@ class Window(QMainWindow):
         needs_cable = action in ("listen", "talk") and source == "dm32"
         if needs_cable and not self.port.currentText().strip():
             raise ValueError("Select the DM32 programming cable.")
-        if not self.model_dir.text().strip():
-            raise ValueError("Select the extracted model folder in Setup.")
+        model_path = self.model_dir.text().strip()
+        if not model_path:
+            if self.mode.currentData() == "h3video":
+                model_path = bbfm_models.local_video_model_path()
+            if not model_path:
+                raise ValueError(
+                    "Select the H3 video checkpoint (.pt) in Setup."
+                    if self.mode.currentData() == "h3video"
+                    else "Select the extracted model folder in Setup."
+                )
         return StationSettings(
-            self.model_dir.text().strip(), self.compute.currentData(), self.mode.currentData(),
+            model_path, self.compute.currentData(), self.mode.currentData(),
             self.rx_source.currentData(), self.port.currentText().strip(), hz,
             self.rtl_serial.text().strip() or "0", self.rtl_gain.value(), self.rtl_ppm.value(),
             self.radio_gain.value(), self.tx_peak.value(), self.callsign.text().strip(),
@@ -526,6 +641,8 @@ class Window(QMainWindow):
             tx_source=self.tx_source.currentData(), pluto_uri=self.pluto_uri.text().strip() or "ip:192.168.2.1",
             pluto_rx_gain=self.pluto_rx_gain.value(), pluto_tx_gain=self.pluto_tx_gain.value(),
             pluto_tx_correction=self.pluto_tx_correction.value(),
+            h3_vae_dir=self.h3_vae_dir.text().strip(),
+            camera_index=self.camera_index.value(),
         )
 
     @property
@@ -569,14 +686,28 @@ class Window(QMainWindow):
             guide = "Half duplex · Release PTT to return to listening."
         self.guide.setText(guide)
         for control in (self.mode, self.rx_source, self.tx_source, self.frequency, self.tx_frequency,
-                        self.model_dir, self.choose, self.test, self.download, self.mic, self.speaker, self.callsign,
+                        self.model_dir, self.choose, self.test, self.mic, self.speaker, self.callsign,
                         self.radio_gain, self.tx_peak, self.latch):
             control.setEnabled(not busy)
+        is_video = self.mode.currentData() == "h3video"
+        self.video_display.setVisible(is_video)
+        self.keyer_label.setText("Video keyer" if is_video else "Voice keyer")
+        self.choose_file.setToolTip(
+            "Choose a video file to transmit." if is_video
+            else "Choose an audio file or the audio track of a video."
+        )
+        self.file_name.setPlaceholderText("Choose a video file" if is_video else "Choose an audio or video file")
+        from .bbfm_video_onnx import is_video_onnx_bundle
+        uses_video_onnx = is_video and is_video_onnx_bundle(self.model_dir.text().strip())
+        self.download.setEnabled(not busy and self.model_mode != "h3video")
+        self.h3_vae_dir.setEnabled(not busy and is_video and not uses_video_onnx)
+        self.choose_vae.setEnabled(not busy and is_video and not uses_video_onnx)
+        self.camera_index.setEnabled(not busy and is_video)
         self.port.setEnabled(not busy)
         self.refresh.setEnabled(not busy)
         self.check_fw.setEnabled(not busy and bool(self.port.currentText().strip()))
         self.install_fw.setEnabled(not busy and bool(self.checked_radio and not self.checked_radio.patched))
-        self.compute.setEnabled(not busy and self.model_mode == "kvae")
+        self.compute.setEnabled(not busy and self.model_mode in ("kvae", "h3video"))
         for control in (self.rtl_serial, self.rtl_gain, self.rtl_ppm):
             control.setEnabled(not busy and self.rx_source.currentData() == "rtl")
         self.pluto_uri.setEnabled(not busy and "pluto" in (self.rx_source.currentData(), self.tx_source.currentData()))
@@ -584,15 +715,23 @@ class Window(QMainWindow):
         for control in (self.pluto_tx_gain, self.pluto_tx_correction):
             control.setEnabled(not busy and self.tx_source.currentData() == "pluto")
         self.dm32_pilot_mmse.setEnabled(not busy and self.rx_source.currentData() == "dm32"
-                                       and self.mode.currentData() == "kvae")
+                                       and self.mode.currentData() in ("kvae", "h3video"))
         if finishing:
             caption = "Finishing over…"
+        elif is_video:
+            if self.latch.isChecked():
+                caption = "Stop camera" if self.talking else "Start camera"
+            else:
+                caption = "Release to finish" if self.talking else "Hold for camera"
         elif self.latch.isChecked():
             caption = "Finish over" if self.talking else "Start talking"
         else:
             caption = "Release to finish" if self.talking else "Hold to talk"
         self.talk.setText(caption)
-        self.talk.setToolTip("Hold Space to talk. Release to finish the over.")
+        self.talk.setToolTip(
+            "Hold Space for camera transmit. Release to finish the over."
+            if is_video else "Hold Space to talk. Release to finish the over."
+        )
 
     def _start(self, action, *, keep_error=False):
         if self.setup_job:
@@ -611,6 +750,8 @@ class Window(QMainWindow):
             self.station.monitor = ReceiveMonitor(settings)
             self.waterfall.clear()
             self.waterfall.set_ring(self.station.monitor.ring)
+            if settings.mode == "h3video":
+                self.video_display.clear()
             self.level.setText("RSSI —")
             self.meter_timer.start()
             self.rx_status = "Preparing receiver…"
@@ -622,6 +763,8 @@ class Window(QMainWindow):
         job.stats.connect(self._show_stats, queued)
         job.failed.connect(self._failed, queued)
         job.finished.connect(self._finished, queued)
+        if action in ("listen", "talk") and settings.mode == "h3video":
+            job.frame_ready.connect(self.video_display.enqueue_gop, queued)
         self.status.setText("Preparing transmitter · RX active" if len(self.jobs) == 2 else "Preparing inference…")
         self._controls()
         job.start()
@@ -796,6 +939,7 @@ class Window(QMainWindow):
             self._stop()
             event.ignore()
         else:
+            self.closing = True
             event.accept()
 
 
