@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from aetv.bbfm_video_onnx import VIDEO_ONNX_FORMAT, OnnxH3VideoCodec, check_video_bundle
 
 DEFAULT_BUNDLE_DIR = Path("/pool0/aetv_h3_runs/bbfm-h3-apple-export")
+DEFAULT_TEACHER_CKPT = Path("/pool0/aetv_h3_runs/bbfm-h3-video-4fps/best.pt")
 DEFAULT_OUTPUT_DIR = Path("/pool0/aetv_h3_runs/bbfm-h3-onnx")
 
 
@@ -180,7 +181,13 @@ class _TxProjectorCore(nn.Module):
 class ExportableMobileTX(nn.Module):
     def __init__(self, mob_bundle: dict):
         super().__init__()
-        self.encoder = _MobileEncoderCore()
+        cfg = mob_bundle.get("model_config", {})
+        self.encoder = _MobileEncoderCore(
+            base_ch=int(cfg.get("enc_base_ch", 48)),
+            vit_dim=int(cfg.get("enc_vit_dim", 320)),
+            vit_depth=int(cfg.get("enc_vit_depth", 4)),
+            vit_heads=int(cfg.get("enc_vit_heads", 8)),
+        )
         self.encoder.load_state_dict(mob_bundle["mobile_encoder"], strict=True)
         self.tx_proj = _TxProjectorCore()
         self.tx_proj.load_state_dict(mob_bundle["mobile_tx_proj"], strict=True)
@@ -220,7 +227,13 @@ class ExportableMobileTX(nn.Module):
 class ExportableMobileAnchor(nn.Module):
     def __init__(self, mob_bundle: dict):
         super().__init__()
-        self.encoder = _MobileEncoderCore()
+        cfg = mob_bundle.get("model_config", {})
+        self.encoder = _MobileEncoderCore(
+            base_ch=int(cfg.get("enc_base_ch", 48)),
+            vit_dim=int(cfg.get("enc_vit_dim", 320)),
+            vit_depth=int(cfg.get("enc_vit_depth", 4)),
+            vit_heads=int(cfg.get("enc_vit_heads", 8)),
+        )
         self.encoder.load_state_dict(mob_bundle["mobile_encoder"], strict=True)
         self.register_buffer("im_mean", mob_bundle["im_mean"].float().view(1, 3, 1, 1, 1))
         self.register_buffer("im_std", mob_bundle["im_std"].float().view(1, 3, 1, 1, 1))
@@ -418,6 +431,263 @@ class ExportableViT3DDecoder(nn.Module):
         return rgb.clamp(0.0, 1.0)
 
 
+class _ReplicateConv3dONNX(nn.Module):
+    def __init__(self, ci: int, co: int, k: tuple[int, int, int] = (3, 3, 3)):
+        super().__init__()
+        self.tp = k[0] // 2
+        self.conv = nn.Conv3d(ci, co, k, padding=(0, k[1] // 2, k[2] // 2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.tp:
+            left = x[:, :, :1].expand(-1, -1, self.tp, -1, -1)
+            right = x[:, :, -1:].expand(-1, -1, self.tp, -1, -1)
+            x = torch.cat([left, x, right], dim=2)
+        return self.conv(x)
+
+
+class _SEResBlock3dONNX(nn.Module):
+    def __init__(self, c: int):
+        super().__init__()
+        self.n1 = _gn(c)
+        self.c1 = _ReplicateConv3dONNX(c, c, (3, 3, 3))
+        self.n2 = _gn(c)
+        self.c2 = _ReplicateConv3dONNX(c, c, (3, 3, 3))
+        se_c = max(8, c // 4)
+        self.se_c0 = nn.Conv3d(c, se_c, 1)
+        self.se_c2 = nn.Conv3d(se_c, c, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.c2(F.silu(self.n2(self.c1(F.silu(self.n1(x))))))
+        s = torch.sigmoid(self.se_c2(F.silu(self.se_c0(h.mean(dim=(2, 3, 4), keepdim=True)))))
+        return x + h * s
+
+
+class ExportablePixelRefiner(nn.Module):
+    """Exact opset-17 mirror of `FullResPixelRefiner(base_ch=48, motion_diff=True)`."""
+
+    def __init__(self, teacher_sd: dict[str, torch.Tensor], base_ch: int = 48):
+        super().__init__()
+        self.px_gate = nn.Sequential(
+            nn.Conv2d(11, 24, 3, padding=1),
+            _gn(24),
+            nn.SiLU(),
+            nn.Conv2d(24, 1, 3, padding=1),
+        )
+        n_blocks = 4 if base_ch >= 48 else 3
+        self.stem = _ReplicateConv3dONNX(11, base_ch, (3, 3, 3))
+        self.body = nn.ModuleList([_SEResBlock3dONNX(base_ch) for _ in range(n_blocks)])
+        self.out_norm = _gn(base_ch)
+        self.out_rgb = _ReplicateConv3dONNX(base_ch, 3, (3, 3, 3))
+
+        ref_sd = {k[len("px_refiner."):]: v.float() for k, v in teacher_sd.items() if k.startswith("px_refiner.")}
+        with torch.no_grad():
+            mapped = {}
+            for k, v in ref_sd.items():
+                if ".se.1." in k:
+                    k = k.replace(".se.1.", ".se_c0.")
+                elif ".se.3." in k:
+                    k = k.replace(".se.3.", ".se_c2.")
+                mapped[k] = v
+            self.load_state_dict(mapped, strict=True)
+
+    def forward(
+        self,
+        rgb_base: torch.Tensor,
+        prev_rgb_last: torch.Tensor,
+        prev_conf: torch.Tensor,
+        curr_conf: torch.Tensor,
+        has_state: torch.Tensor,
+    ) -> torch.Tensor:
+        b, _, t, h, w = rgb_base.shape
+        hs = has_state.view(b, 1, 1, 1, 1)
+        p0 = hs[:, :, 0] * prev_rgb_last + (1.0 - hs[:, :, 0]) * rgb_base[:, :, 0]
+        c0 = rgb_base[:, :, 0]
+        gate_in = torch.cat(
+            [
+                p0,
+                c0,
+                (p0 - c0).abs(),
+                prev_conf.view(b, 1, 1, 1).expand(b, 1, h, w),
+                curr_conf.view(b, 1, 1, 1).expand(b, 1, h, w),
+            ],
+            dim=1,
+        )
+        gate_px = torch.sigmoid(self.px_gate(gate_in)).unsqueeze(2) * hs
+        p_t0 = gate_px * p0.unsqueeze(2) + (1.0 - gate_px) * rgb_base[:, :, 0:1]
+        prev_seq = torch.cat([p_t0, rgb_base[:, :, :-1]], dim=2)
+        gate_seq = torch.cat([gate_px, torch.ones((b, 1, t - 1, h, w), dtype=rgb_base.dtype, device=rgb_base.device)], dim=2)
+        conf_seq = curr_conf.view(b, 1, 1, 1, 1).expand(b, 1, t, h, w)
+        inp = torch.cat([rgb_base, prev_seq, rgb_base - prev_seq, gate_seq, conf_seq], dim=1)
+        h_feat = self.stem(inp)
+        for blk in self.body:
+            h_feat = blk(h_feat)
+        delta = self.out_rgb(F.silu(self.out_norm(h_feat)))
+        return (rgb_base + delta).clamp(0.0, 1.0)
+
+
+class _StaticTemporalIsolatedGN(nn.Module):
+    def __init__(self, orig: nn.Module):
+        super().__init__()
+        self.num_groups = int(orig.num_groups)
+        self.num_channels = int(orig.num_channels)
+        self.eps = float(orig.eps)
+        self.weight = nn.Parameter(orig.weight.detach().float().clone())
+        self.bias = nn.Parameter(orig.bias.detach().float().clone())
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() == 5:
+            b, c, t, h, w = x.shape
+            x2d = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+            y2d = F.group_norm(x2d, self.num_groups, self.weight, self.bias, self.eps)
+            return y2d.reshape(b, t, c, h, w).permute(0, 2, 1, 3, 4)
+        return F.group_norm(x, self.num_groups, self.weight, self.bias, self.eps)
+
+
+class _StaticCausalConv3d(nn.Module):
+    """Static opset-17 & CoreML-friendly causal 3D conv with explicit slice reflect + zero temporal pad."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        stride: tuple[int, int, int],
+        padding: tuple[int, int, int],
+        dilation: tuple[int, int, int] = (1, 1, 1),
+        spatial_asym: bool = False,
+    ):
+        super().__init__()
+        self.stride = tuple(int(v) for v in stride)
+        self.pad = tuple(int(v) for v in padding)
+        self.dilation = tuple(int(v) for v in dilation)
+        self.spatial_asym = bool(spatial_asym)
+        out_c, in_c, kt, kh, kw = weight.shape
+        self.conv = nn.Conv3d(
+            in_c,
+            out_c,
+            (kt, kh, kw),
+            stride=self.stride,
+            padding=0,
+            dilation=self.dilation,
+            bias=bias is not None,
+        )
+        with torch.no_grad():
+            self.conv.weight.copy_(weight.float())
+            if bias is not None and self.conv.bias is not None:
+                self.conv.bias.copy_(bias.float())
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pt, ph, pw = self.pad
+        if self.spatial_asym:
+            x = torch.cat([x, x[:, :, :, -2:-1, :]], dim=3)
+            x = torch.cat([x, x[:, :, :, :, -2:-1]], dim=4)
+        else:
+            if ph > 0:
+                x = torch.cat([x[:, :, :, 1 : 1 + ph, :].flip(3), x, x[:, :, :, -1 - ph : -1, :].flip(3)], dim=3)
+            if pw > 0:
+                x = torch.cat([x[:, :, :, :, 1 : 1 + pw].flip(4), x, x[:, :, :, :, -1 - pw : -1].flip(4)], dim=4)
+        if pt > 0:
+            zeros = torch.zeros(
+                (x.shape[0], x.shape[1], pt * 2, x.shape[3], x.shape[4]),
+                dtype=x.dtype,
+                device=x.device,
+            )
+            x = torch.cat([zeros, x], dim=2)
+        return self.conv(x)
+
+
+def _convert_conv_or_lora(mod: nn.Module, *, spatial_asym: bool = False) -> nn.Module:
+    from aetv.v9_h3 import LoRASpatialConv3d
+
+    if isinstance(mod, LoRASpatialConv3d):
+        base = mod.base
+        w_up = mod.lora_up.weight.float().flatten(2).squeeze(-1)
+        w_dn = mod.lora_down.weight.float()
+        w_eff = base.weight.float() + mod.scale * torch.einsum("or,riklm->oiklm", w_up, w_dn)
+        bias = base.bias.float() if base.bias is not None else None
+        return _StaticCausalConv3d(w_eff, bias, base.stride, base.padding, base.dilation, spatial_asym=spatial_asym)
+    w = mod.weight.float()
+    b = mod.bias.float() if mod.bias is not None else None
+    pad = mod.padding if isinstance(mod.padding, tuple) else (mod.padding, mod.padding, mod.padding)
+    stride = mod.stride if isinstance(mod.stride, tuple) else (mod.stride, mod.stride, mod.stride)
+    dil = mod.dilation if isinstance(mod.dilation, tuple) else (mod.dilation, mod.dilation, mod.dilation)
+    if sum(pad) == 0 and not spatial_asym:
+        c = nn.Conv3d(
+            mod.in_channels, mod.out_channels, mod.kernel_size,
+            stride=stride, padding=0, dilation=dil, bias=b is not None,
+        )
+        with torch.no_grad():
+            c.weight.copy_(w)
+            if b is not None and c.bias is not None:
+                c.bias.copy_(b)
+        return c
+    return _StaticCausalConv3d(w, b, stride, pad, dil, spatial_asym=spatial_asym)
+
+
+def _convert_teacher_encoder_tree(enc: nn.Module) -> None:
+    enc.conv_in = _convert_conv_or_lora(enc.conv_in)
+    enc.conv_out = _convert_conv_or_lora(enc.conv_out)
+    enc.norm_out = _StaticTemporalIsolatedGN(enc.norm_out)
+    for lvl in enc.down:
+        for blk in lvl.block:
+            blk.norm1 = _StaticTemporalIsolatedGN(blk.norm1)
+            blk.norm2 = _StaticTemporalIsolatedGN(blk.norm2)
+            blk.conv1 = _convert_conv_or_lora(blk.conv1)
+            blk.conv2 = _convert_conv_or_lora(blk.conv2)
+            if hasattr(blk, "nin_shortcut"):
+                blk.nin_shortcut = _convert_conv_or_lora(blk.nin_shortcut)
+        if hasattr(lvl, "downsample"):
+            ds = lvl.downsample
+            lvl.downsample = _convert_conv_or_lora(ds.conv, spatial_asym=(ds.space_stride == 2))
+
+
+class ExportableH3TeacherTX(nn.Module):
+    """Static-shape LoRA-merged Original H3 Encoder (`win5` + `hs` -> `y_tx (1, 2816)`)."""
+
+    def __init__(self, codec):
+        super().__init__()
+        import copy
+
+        self.register_buffer("im_mean", codec.im_mean.detach().float().clone())
+        self.register_buffer("im_std", codec.im_std.detach().float().clone())
+        self.register_buffer("lat_mean", codec.lat_mean.detach().float().clone())
+        self.register_buffer("lat_std", codec.lat_std.detach().float().clone())
+
+        self.encoder = copy.deepcopy(codec.h3.encoder).float()
+        _convert_teacher_encoder_tree(self.encoder)
+        self.quant_conv = _convert_conv_or_lora(copy.deepcopy(codec.h3.quant_conv).float())
+        self.tx_proj = copy.deepcopy(codec.tx_proj).float()
+        self.global_encoder = copy.deepcopy(codec.global_encoder).float()
+
+    def _to_input(self, x01: torch.Tensor) -> torch.Tensor:
+        b, c, t, h, w = x01.shape
+        x2d = x01.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+        padded = _reflect_pad_h2(x2d).view(b, t, c, 112, w).permute(0, 2, 1, 3, 4)
+        return (padded - self.im_mean) / self.im_std
+
+    def forward(self, win5: torch.Tensor, hs: torch.Tensor) -> torch.Tensor:
+        b = win5.shape[0]
+        moments = self.quant_conv(self.encoder(self._to_input(win5)))[:, :24]
+        z0_norm = (moments[:, :, 0] - self.lat_mean) / self.lat_std
+        z1_norm = (moments[:, :, 1] - self.lat_mean) / self.lat_std
+        z_main, z_aux = self.tx_proj(z0_norm, z1_norm, hs)
+
+        vf = win5[:, :, 1:]
+        m_all = vf.mean(dim=(2, 3, 4))
+        s_all = torch.sqrt((vf - m_all.view(b, 3, 1, 1, 1)).pow(2).mean(dim=(2, 3, 4)))
+        m_f0 = vf[:, :, 0].mean(dim=(2, 3))
+        m_f3 = vf[:, :, -1].mean(dim=(2, 3))
+        dv = vf[:, :, 1:] - vf[:, :, :-1]
+        dv_m = dv.mean(dim=(2, 3, 4), keepdim=True)
+        s_dv = torch.sqrt((dv - dv_m).pow(2).mean(dim=(2, 3, 4)))
+        thumb = F.avg_pool2d(vf.mean(dim=2), kernel_size=(54, 64), stride=(54, 64)).flatten(1)
+        stats = torch.cat([m_all, s_all, m_f0, m_f3, s_dv, thumb], dim=1)
+        g_anchor = 2.0 * torch.tanh(self.global_encoder(stats))
+
+        out_z = torch.cat([z_main.reshape(b, 2016), z_aux.reshape(b, 756), g_anchor], dim=1)
+        rms = torch.sqrt(out_z.pow(2).mean(dim=1, keepdim=True) + 1e-6)
+        return out_z / rms
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -434,6 +704,10 @@ def _psnr(a: np.ndarray, b: np.ndarray) -> float:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bundle-dir", type=Path, default=DEFAULT_BUNDLE_DIR)
+    ap.add_argument("--mobile", type=Path, default=None)
+    ap.add_argument("--teacher", type=Path, default=DEFAULT_TEACHER_CKPT)
+    ap.add_argument("--vae-dir", type=Path, default=None)
+    ap.add_argument("--encoder-mode", choices=("teacher", "mobile"), default="teacher")
     ap.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     ap.add_argument("--block-size", type=int, default=32)
     args = ap.parse_args()
@@ -441,19 +715,61 @@ def main() -> int:
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     ref = dict(np.load(args.bundle_dir / "ref_fixture.npz"))
-    mob_bundle = torch.load(args.bundle_dir / "mobile_components.pt", map_location="cpu", weights_only=False)
+    mob_path = args.mobile or (args.bundle_dir / "mobile_components.pt")
+    mob_bundle = torch.load(mob_path, map_location="cpu", weights_only=False)
     dec_bundle = torch.load(args.bundle_dir / "h3_vit_decoder_merged.pt", map_location="cpu", weights_only=False)
+    teacher_ckpt = torch.load(args.teacher, map_location="cpu", weights_only=False)
+    teacher_cfg = teacher_ckpt.get("model_config", {})
+    teacher_sd = teacher_ckpt.get("model_state_dict", teacher_ckpt)
 
-    tx_mod = ExportableMobileTX(mob_bundle).eval()
+    ref_teacher_y = None
+    if args.encoder_mode == "teacher":
+        from aetv.v9_h3 import AETVH3Codec, DEFAULT_H3_VAE_DIR
+
+        vae_dir = args.vae_dir or DEFAULT_H3_VAE_DIR
+        t_codec = AETVH3Codec(
+            enc_lora_rank=int(teacher_cfg.get("enc_lora_rank", 32)),
+            dec_lora_rank=int(teacher_cfg.get("dec_lora_rank", 16)),
+            tx_dim=int(teacher_cfg.get("tx_dim", 256)),
+            tx_depth=int(teacher_cfg.get("tx_depth", 4)),
+            rx_dim=int(teacher_cfg.get("rx_dim", 384)),
+            rx_depth=int(teacher_cfg.get("rx_depth", 8)),
+            refiner_channels=int(teacher_cfg.get("refiner_channels", 48)),
+            rope_ref=tuple(teacher_cfg.get("rope_ref", (9, 16, 16))),
+            vae_dir=vae_dir,
+            load_base_weights=True,
+        )
+        t_codec.load_adapter_state_dict(teacher_sd)
+        t_codec.h3.encoder.gradient_checkpointing = False
+        t_codec.eval()
+        tx_mod = ExportableH3TeacherTX(t_codec).eval()
+        with torch.no_grad():
+            win5_t = torch.from_numpy(ref["tx_win5"])
+            hs_t = torch.from_numpy(ref["tx_hs"])
+            ref_teacher_y = tx_mod(win5_t, hs_t).numpy()
+        del t_codec
+    else:
+        tx_mod = ExportableMobileTX(mob_bundle).eval()
+
     anc_mod = ExportableMobileAnchor(mob_bundle).eval()
     den_mod = ExportableRxDenoiser(mob_bundle).eval()
     dec_mod = ExportableViT3DDecoder(dec_bundle).eval()
+    ref_mod = ExportablePixelRefiner(teacher_sd, base_ch=int(teacher_cfg.get("refiner_channels", 48))).eval()
 
     with torch.no_grad():
         t0 = time.perf_counter()
+        if args.encoder_mode == "teacher" and torch.cuda.is_available():
+            tx_export = tx_mod.half().cuda()
+            tx_inputs = (torch.from_numpy(ref["tx_win5"]).half().cuda(), torch.from_numpy(ref["tx_hs"]).half().cuda())
+        elif args.encoder_mode == "teacher":
+            tx_export = tx_mod.half()
+            tx_inputs = (torch.from_numpy(ref["tx_win5"]).half(), torch.from_numpy(ref["tx_hs"]).half())
+        else:
+            tx_export = tx_mod
+            tx_inputs = (torch.from_numpy(ref["tx_win5"]), torch.from_numpy(ref["tx_hs"]))
         torch.onnx.export(
-            tx_mod,
-            (torch.from_numpy(ref["tx_win5"]), torch.from_numpy(ref["tx_hs"])),
+            tx_export,
+            tx_inputs,
             str(out / "mobile_tx.onnx"),
             input_names=["win5", "hs"],
             output_names=["y_tx"],
@@ -461,7 +777,7 @@ def main() -> int:
             dynamo=False,
         )
         onnx.checker.check_model(str(out / "mobile_tx.onnx"))
-        print(f"Exported mobile_tx.onnx ({time.perf_counter() - t0:.1f}s)", flush=True)
+        print(f"Exported mobile_tx.onnx ({args.encoder_mode}, {time.perf_counter() - t0:.1f}s)", flush=True)
 
         t0 = time.perf_counter()
         torch.onnx.export(
@@ -496,6 +812,24 @@ def main() -> int:
         onnx.checker.check_model(str(out / "rx_denoiser.onnx"))
         print(f"Exported rx_denoiser.onnx ({time.perf_counter() - t0:.1f}s)", flush=True)
 
+        t0 = time.perf_counter()
+        rgb01 = torch.from_numpy(ref["ref_rgb4_base"])
+        prev_rgb = torch.zeros((1, 3, 108, 192), dtype=torch.float32)
+        pconf = torch.zeros((1, 1), dtype=torch.float32)
+        cconf = torch.ones((1, 1), dtype=torch.float32)
+        hstate = torch.zeros((1, 1), dtype=torch.float32)
+        torch.onnx.export(
+            ref_mod,
+            (rgb01, prev_rgb, pconf, cconf, hstate),
+            str(out / "px_refiner.onnx"),
+            input_names=["rgb_base", "prev_rgb_last", "prev_conf", "curr_conf", "has_state"],
+            output_names=["rgb4"],
+            opset_version=17,
+            dynamo=False,
+        )
+        onnx.checker.check_model(str(out / "px_refiner.onnx"))
+        print(f"Exported px_refiner.onnx ({time.perf_counter() - t0:.1f}s)", flush=True)
+
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             raw_dec = tmp_dir / "vit_decoder_fp32.onnx"
@@ -509,13 +843,24 @@ def main() -> int:
                 opset_version=17,
                 dynamo=False,
             )
-            print(f"Exported FP32 vit_decoder graph ({time.perf_counter() - t0:.1f}s), quantizing W4 (g={args.block_size})...", flush=True)
+            raw_model = onnx.load(str(raw_dec), load_external_data=False)
+            exclude_nodes = [
+                n.name
+                for n in raw_model.graph.node
+                if n.op_type in ("MatMul", "Gemm") and not n.name.startswith("/blocks.")
+            ]
+            print(
+                f"Exported FP32 vit_decoder graph ({time.perf_counter() - t0:.1f}s), "
+                f"quantizing W4_asym (g={args.block_size}, excluding {exclude_nodes})...",
+                flush=True,
+            )
             t0 = time.perf_counter()
             quantizer = MatMulNBitsQuantizer(
                 str(raw_dec),
                 block_size=args.block_size,
-                is_symmetric=True,
+                is_symmetric=False,
                 accuracy_level=4,
+                nodes_to_exclude=exclude_nodes,
             )
             quantizer.process()
             vit_out = out / "vit_decoder.onnx"
@@ -534,12 +879,14 @@ def main() -> int:
 
     manifest = {
         "format": VIDEO_ONNX_FORMAT,
-        "quantization": f"int4_block{args.block_size}_symmetric",
+        "encoder": f"h3_{args.encoder_mode}_fp16" if args.encoder_mode == "teacher" else "mobile_fp32",
+        "quantization": f"int4_block{args.block_size}_asymmetric_blocks_only",
         "files": files,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     check_video_bundle(out, verify=True)
 
+    tx_ref = ref_teacher_y if ref_teacher_y is not None else ref["ref_y_tx"]
     # Verify runtime & PSNR
     for dev in ("cuda", "cpu"):
         try:
@@ -547,7 +894,9 @@ def main() -> int:
         except Exception as exc:
             print(f"Skipping {dev} verify: {exc}", flush=True)
             continue
+        t_tx = time.perf_counter()
         y_tx = codec._run_session(codec.tx_session, {"win5": ref["tx_win5"], "hs": ref["tx_hs"]})[0]
+        tx_ms = (time.perf_counter() - t_tx) * 1000.0
         z0 = codec._run_session(codec.anchor_session, {"frame": ref["anchor_frame"]})[0]
         z_pair, _ = codec._run_session(
             codec.denoiser_session,
@@ -565,7 +914,7 @@ def main() -> int:
         dec_ms = (time.perf_counter() - t_dec) * 1000.0
         psnr = _psnr(rgb_out, ref["ref_rgb4_base"])
         print(
-            f"ONNX [{codec.provider}] TX_max={np.max(np.abs(y_tx - ref['ref_y_tx'])):.2e}  "
+            f"ONNX [{codec.provider}] TX_max={np.max(np.abs(y_tx - tx_ref)):.2e} ({tx_ms:.1f} ms)  "
             f"Anchor_max={np.max(np.abs(z0 - ref['ref_z0_norm'])):.2e}  "
             f"Den_max={np.max(np.abs(z_pair - ref['ref_z_pair_unnorm'])):.2e}  "
             f"ViT3D_PSNR={psnr:.2f} dB  dec={dec_ms:.1f} ms",

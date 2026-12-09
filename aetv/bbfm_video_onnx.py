@@ -103,12 +103,19 @@ class OnnxH3VideoCodec:
             if encode in (None, False)
             else None
         )
+        px_refiner_path = self.folder / "px_refiner.onnx"
+        self.refiner_session = (
+            session_for(ort, px_refiner_path, self.provider)
+            if encode in (None, False) and px_refiner_path.is_file()
+            else None
+        )
 
         self._tx_last_frame: np.ndarray | None = None
         self._rx_prev_z0 = np.zeros((1, 24, 7, 12), dtype=np.float32)
         self._rx_prev_z1 = np.zeros((1, 24, 7, 12), dtype=np.float32)
         self._rx_prev_conf = np.zeros((1, 1), dtype=np.float32)
         self._rx_has_state = np.zeros((1, 1), dtype=np.float32)
+        self._rx_prev_rgb_last = np.zeros((1, 3, VIDEO_HEIGHT, VIDEO_WIDTH), dtype=np.float32)
 
         # Warm up active sessions so DirectML/CUDA shaders compile before live OTA traffic.
         if self.tx_session is not None:
@@ -126,6 +133,7 @@ class OnnxH3VideoCodec:
         self._rx_prev_z1.fill(0.0)
         self._rx_prev_conf.fill(0.0)
         self._rx_has_state.fill(0.0)
+        self._rx_prev_rgb_last.fill(0.0)
 
     def _run_session(self, session, inputs: dict[str, np.ndarray]) -> list[np.ndarray]:
         feed = {}
@@ -202,8 +210,22 @@ class OnnxH3VideoCodec:
         if z_pair is None or z1_clean is None:
             raise RuntimeError(f"Unexpected rx_denoiser output shapes: {[o.shape for o in den_outs]}")
 
-        rgb4 = self._run_session(self.decoder_session, {"z_pair": z_pair})[0]
-        rgb4 = np.clip(rgb4, 0.0, 1.0)
+        rgb_base = self._run_session(self.decoder_session, {"z_pair": z_pair})[0]
+        rgb_base = np.clip(rgb_base, 0.0, 1.0)
+        if self.refiner_session is not None:
+            rgb4 = self._run_session(
+                self.refiner_session,
+                {
+                    "rgb_base": rgb_base,
+                    "prev_rgb_last": self._rx_prev_rgb_last,
+                    "prev_conf": self._rx_prev_conf,
+                    "curr_conf": curr_conf,
+                    "has_state": self._rx_has_state,
+                },
+            )[0]
+            rgb4 = np.clip(rgb4, 0.0, 1.0)
+        else:
+            rgb4 = rgb_base
         last_frame = rgb4[:, :, -1:, :, :]
         next_z0 = self._run_session(self.anchor_session, {"frame": last_frame})[0]
 
@@ -211,6 +233,7 @@ class OnnxH3VideoCodec:
         self._rx_prev_z1 = z1_clean.copy()
         self._rx_prev_conf = curr_conf
         self._rx_has_state.fill(1.0)
+        self._rx_prev_rgb_last = rgb4[:, :, -1, :, :].copy()
 
         uint8_frames = np.round(rgb4[0] * 255.0).clip(0.0, 255.0).astype(np.uint8)
         return np.ascontiguousarray(np.transpose(uint8_frames, (1, 2, 3, 0)))

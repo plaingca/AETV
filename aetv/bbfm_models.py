@@ -14,11 +14,11 @@ import zipfile
 from .codec import model_cache_dir
 from .tls import download_ssl_context
 
-REVISION = "86321a69aed89fe17a97082687b9c0789cf1da47"
+REVISION = "0370d80c706ea978493106d5d7afb2eb11e2e91b"
 BASE = f"https://huggingface.co/AETV/BBFM-Station/resolve/{REVISION}"
 BUNDLES = {
     "kvae": ("kvae-bbfm-onnx.zip", 642487235, "5e55083e8c5b928fbb15b673f101457d8eb14b3730bba062e19f7d629bb6a7ad"),
-    "h3video": ("h3-bbfm-video-onnx.zip", 1674291255, "9551ae385a38f064dc7efb92c0302fea3bf09b04654865a28b1819ab5b983fce"),
+    "h3video": ("h3-bbfm-video-onnx.zip", 2144179277, "752e74814a0ad856337c0b5ddcc243baae44874e32b6a4056420bc9022eb91fd"),
     "windows": ("rade-lmr60-windows-x64.zip", 14495996, "11a6e81735b8607bbe5f149d686a5fa043bb56dbb1b8b262d4138247775f7531"),
     "linux": ("rade-lmr60-linux-x64.zip", 14527829, "b5ce08ae6aee2fc79e9e7262f2b552d5307d3ba2a5912d2539f505627d19b02a"),
 }

@@ -435,6 +435,21 @@ def _write_synthetic_h3_onnx_bundle(folder):
         [numpy_helper.from_array(np.array([1, 3, 4, 108, 192], np.int64), "shape_clip")],
     )
 
+    # 5. px_refiner: identity refiner (rgb_base -> rgb4)
+    p_out = helper.make_node("Identity", ["rgb_base"], ["rgb4"])
+    files["px_refiner.onnx"] = _save(
+        "px_refiner",
+        [
+            helper.make_tensor_value_info("rgb_base", TensorProto.FLOAT, [1, 3, 4, 108, 192]),
+            helper.make_tensor_value_info("prev_rgb_last", TensorProto.FLOAT, [1, 3, 108, 192]),
+            helper.make_tensor_value_info("prev_conf", TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info("curr_conf", TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info("has_state", TensorProto.FLOAT, [1, 1]),
+        ],
+        [helper.make_tensor_value_info("rgb4", TensorProto.FLOAT, [1, 3, 4, 108, 192])],
+        [p_out],
+    )
+
     (folder / "manifest.json").write_text(
         json.dumps({"format": VIDEO_ONNX_FORMAT, "files": files}, indent=2), encoding="utf-8"
     )
