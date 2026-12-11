@@ -38,6 +38,7 @@ VIDEO_BLOCK_TAGS = 1.25 * linalg.hadamard(8, dtype=float)[1 : 1 + VIDEO_GOP_BLOC
 _TAG_NORM = float(np.linalg.norm(VIDEO_BLOCK_TAGS[0]))
 
 DEFAULT_VIDEO_ONNX_CANDIDATES = (
+    Path("/pool0/aetv_h3_runs/bbfm-h3-v2-tflow-onnx"),
     Path("/pool0/aetv_h3_runs/bbfm-h3-onnx"),
 )
 DEFAULT_VIDEO_CHECKPOINT_CANDIDATES = (
@@ -398,10 +399,12 @@ class H3BBFMCodec:
     ):
         import torch
         from .v9_h3 import AETVH3Codec
+        from .v9_h3_v2 import AETVH3CodecV2, H3_V2_ARCHITECTURE
 
         ckpt_path = resolve_video_checkpoint(checkpoint)
         vae_path = resolve_h3_vae_dir(vae_dir, ckpt_path)
         payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        arch = payload.get("architecture", "")
         cfg = payload.get("model_config", {})
         state = payload.get("model_state_dict", payload)
 
@@ -417,23 +420,53 @@ class H3BBFMCodec:
         self.checkpoint_path = ckpt_path
         self.vae_dir = vae_path
 
-        self.codec = AETVH3Codec(
-            enc_lora_rank=int(cfg.get("enc_lora_rank", 32)),
-            dec_lora_rank=int(cfg.get("dec_lora_rank", 16)),
-            tx_dim=int(cfg.get("tx_dim", 256)),
-            tx_depth=int(cfg.get("tx_depth", 4)),
-            rx_dim=int(cfg.get("rx_dim", 384)),
-            rx_depth=int(cfg.get("rx_depth", 8)),
-            refiner_channels=int(cfg.get("refiner_channels", 48)),
-            rope_ref=tuple(cfg.get("rope_ref", (9, 16, 16))),
-            vae_dir=vae_path,
-            height=VIDEO_HEIGHT,
-            width=VIDEO_WIDTH,
-            aux_channels=9,
-            global_values=VIDEO_GLOBAL_VALUES,
-            spatial_power_alloc=bool(cfg.get("spatial_power_alloc", False)),
-            load_base_weights=True,
-        )
+        if arch == H3_V2_ARCHITECTURE:
+            self.codec = AETVH3CodecV2(
+                enc_lora_rank=int(cfg.get("enc_lora_rank", 64)),
+                dec_lora_rank=int(cfg.get("dec_lora_rank", 48)),
+                tx_dim=int(cfg.get("tx_dim", 256)),
+                tx_depth=int(cfg.get("tx_depth", 4)),
+                rx_dim=int(cfg.get("rx_dim", 384)),
+                rx_depth=int(cfg.get("rx_depth", 8)),
+                refiner_channels=int(cfg.get("refiner_channels", 48)),
+                tx_wide_dim=int(cfg.get("tx_wide_dim", 384)),
+                tx_wide_depth=int(cfg.get("tx_wide_depth", 6)),
+                rx_wide_dim=int(cfg.get("rx_wide_dim", 512)),
+                rx_wide_depth=int(cfg.get("rx_wide_depth", 8)),
+                state_ch=int(cfg.get("state_ch", 64)),
+                rx_feat_ch=int(cfg.get("rx_feat_ch", 64)),
+                enh_ch0=int(cfg.get("enh_ch0", 64)),
+                enh_ch1=int(cfg.get("enh_ch1", 128)),
+                enh_ch2=int(cfg.get("enh_ch2", 192)),
+                vit_feat_ch=int(cfg.get("vit_feat_ch", 48)),
+                rope_ref=tuple(cfg.get("rope_ref", (9, 16, 16))),
+                vae_dir=vae_path,
+                height=VIDEO_HEIGHT,
+                width=VIDEO_WIDTH,
+                aux_channels=int(cfg.get("aux_channels", 9)),
+                global_values=int(cfg.get("global_values", VIDEO_GLOBAL_VALUES)),
+                spatial_power_alloc=bool(cfg.get("spatial_power_alloc", False)),
+                full_encoder=bool(cfg.get("full_encoder", False)),
+                load_base_weights=True,
+            )
+        else:
+            self.codec = AETVH3Codec(
+                enc_lora_rank=int(cfg.get("enc_lora_rank", 32)),
+                dec_lora_rank=int(cfg.get("dec_lora_rank", 16)),
+                tx_dim=int(cfg.get("tx_dim", 256)),
+                tx_depth=int(cfg.get("tx_depth", 4)),
+                rx_dim=int(cfg.get("rx_dim", 384)),
+                rx_depth=int(cfg.get("rx_depth", 8)),
+                refiner_channels=int(cfg.get("refiner_channels", 48)),
+                rope_ref=tuple(cfg.get("rope_ref", (9, 16, 16))),
+                vae_dir=vae_path,
+                height=VIDEO_HEIGHT,
+                width=VIDEO_WIDTH,
+                aux_channels=9,
+                global_values=VIDEO_GLOBAL_VALUES,
+                spatial_power_alloc=bool(cfg.get("spatial_power_alloc", False)),
+                load_base_weights=True,
+            )
         self.codec.load_adapter_state_dict(state)
         self.codec.h3.encoder.gradient_checkpointing = False
         self.codec.h3.decoder.gradient_checkpointing = False

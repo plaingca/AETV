@@ -493,3 +493,260 @@ def test_onnx_h3_video_bundle_roundtrip(tmp_path):
     )
     assert len(received) == 2
     assert received[0].shape == (VIDEO_GOP_FRAMES, VIDEO_HEIGHT, VIDEO_WIDTH, 3)
+
+
+def _write_synthetic_h3_v2_tflow_onnx_bundle(folder: Path) -> None:
+    import hashlib
+    import json
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    from aetv.bbfm_video_onnx import VIDEO_ONNX_V2_FORMAT
+
+    opset = [helper.make_opsetid("", 17)]
+
+    def _save(name: str, inputs, outputs, nodes, inits=()):
+        graph = helper.make_graph(nodes, name, inputs, outputs, initializer=list(inits))
+        model = helper.make_model(graph, opset_imports=opset, ir_version=8)
+        onnx.checker.check_model(model)
+        out = folder / f"{name}.onnx"
+        onnx.save(model, out)
+        return hashlib.sha256(out.read_bytes()).hexdigest()
+
+    files = {}
+    # 1. tx_v2: (win5, hs, prev_z1, has_prev_z1) -> (y_tx, z1_norm, z0_norm)
+    files["tx_v2.onnx"] = _save(
+        "tx_v2",
+        [
+            helper.make_tensor_value_info("win5", TensorProto.FLOAT, [1, 3, 5, 108, 192]),
+            helper.make_tensor_value_info("hs", TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info("prev_z1", TensorProto.FLOAT, [1, 24, 7, 12]),
+            helper.make_tensor_value_info("has_prev_z1", TensorProto.FLOAT, [1, 1]),
+        ],
+        [
+            helper.make_tensor_value_info("y_tx", TensorProto.FLOAT, [1, 2816]),
+            helper.make_tensor_value_info("z1_norm", TensorProto.FLOAT, [1, 24, 7, 12]),
+            helper.make_tensor_value_info("z0_norm", TensorProto.FLOAT, [1, 24, 7, 12]),
+        ],
+        [
+            helper.make_node("ReduceMean", ["win5"], ["wm"], axes=[1, 2, 3, 4], keepdims=0),
+            helper.make_node("Reshape", ["hs", "s1"], ["hs1"]),
+            helper.make_node("Mul", ["hs1", "k25"], ["hs_s"]),
+            helper.make_node("Add", ["wm", "hs_s"], ["txs"]),
+            helper.make_node("Reshape", ["txs", "s11"], ["txu"]),
+            helper.make_node("Expand", ["txu", "s2816"], ["y_tx"]),
+            helper.make_node("Expand", ["hs", "s1111"], ["hs4"]),
+            helper.make_node("Mul", ["prev_z1", "has_prev_z1"], ["pz"]),
+            helper.make_node("ReduceMean", ["pz"], ["pzm"], axes=[1, 2, 3], keepdims=1),
+            helper.make_node("Add", ["pzm", "hs4"], ["z1_pre"]),
+            helper.make_node("Expand", ["z1_pre", "sz"], ["z1_norm"]),
+            helper.make_node("Reshape", ["wm", "s1111"], ["w4"]),
+            helper.make_node("Expand", ["w4", "sz"], ["z0_norm"]),
+        ],
+        [
+            numpy_helper.from_array(np.array([1], np.int64), "s1"),
+            numpy_helper.from_array(np.array([1, 1], np.int64), "s11"),
+            numpy_helper.from_array(np.array([1, 2816], np.int64), "s2816"),
+            numpy_helper.from_array(np.array([1, 1, 1, 1], np.int64), "s1111"),
+            numpy_helper.from_array(np.array([1, 24, 7, 12], np.int64), "sz"),
+            numpy_helper.from_array(np.array([0.25], np.float32), "k25"),
+        ],
+    )
+
+    # 2. rx_denoiser: -> (z_pair, z1_clean, next_h, rx_lat_feat, vit_delta)
+    files["rx_denoiser.onnx"] = _save(
+        "rx_denoiser",
+        [
+            helper.make_tensor_value_info("y_rx", TensorProto.FLOAT, [1, 2816]),
+            helper.make_tensor_value_info("w_rx", TensorProto.FLOAT, [1, 2816]),
+            helper.make_tensor_value_info("prev_z0", TensorProto.FLOAT, [1, 24, 7, 12]),
+            helper.make_tensor_value_info("prev_z1", TensorProto.FLOAT, [1, 24, 7, 12]),
+            helper.make_tensor_value_info("prev_h", TensorProto.FLOAT, [1, 64, 7, 12]),
+            helper.make_tensor_value_info("prev_conf", TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info("has_state", TensorProto.FLOAT, [1, 1]),
+        ],
+        [
+            helper.make_tensor_value_info("z_pair", TensorProto.FLOAT, [1, 24, 2, 7, 12]),
+            helper.make_tensor_value_info("z1_clean", TensorProto.FLOAT, [1, 24, 7, 12]),
+            helper.make_tensor_value_info("next_h", TensorProto.FLOAT, [1, 64, 7, 12]),
+            helper.make_tensor_value_info("rx_lat_feat", TensorProto.FLOAT, [1, 64, 7, 12]),
+            helper.make_tensor_value_info("vit_delta", TensorProto.FLOAT, [1, 168, 2048]),
+        ],
+        [
+            helper.make_node("Slice", ["y_rx", "c0", "c2016", "c1"], ["ym"]),
+            helper.make_node("Reshape", ["ym", "sz"], ["z1_clean"]),
+            helper.make_node("Reshape", ["z1_clean", "sz5"], ["z0_5"]),
+            helper.make_node("Concat", ["z0_5", "z0_5"], ["z_pair"], axis=2),
+            helper.make_node("Mul", ["prev_h", "k05"], ["nh"]),
+            helper.make_node("Add", ["nh", "k00"], ["next_h"]),
+            helper.make_node("Identity", ["prev_h"], ["rx_lat_feat"]),
+            helper.make_node("ReduceMean", ["y_rx"], ["ym0"], axes=[1], keepdims=1),
+            helper.make_node("Reshape", ["ym0", "s111"], ["ym3"]),
+            helper.make_node("Expand", ["ym3", "svit"], ["vit_delta"]),
+        ],
+        [
+            numpy_helper.from_array(np.array([0], np.int64), "c0"),
+            numpy_helper.from_array(np.array([2016], np.int64), "c2016"),
+            numpy_helper.from_array(np.array([1], np.int64), "c1"),
+            numpy_helper.from_array(np.array([1, 24, 7, 12], np.int64), "sz"),
+            numpy_helper.from_array(np.array([1, 24, 1, 7, 12], np.int64), "sz5"),
+            numpy_helper.from_array(np.array([1, 1, 1], np.int64), "s111"),
+            numpy_helper.from_array(np.array([1, 168, 2048], np.int64), "svit"),
+            numpy_helper.from_array(np.array([0.5], np.float32), "k05"),
+            numpy_helper.from_array(np.array([0.0], np.float32), "k00"),
+        ],
+    )
+
+    # 3. vit_decoder: (z_pair, vit_delta) -> (rgb_base, vit_z1_tokens)
+    files["vit_decoder.onnx"] = _save(
+        "vit_decoder",
+        [
+            helper.make_tensor_value_info("z_pair", TensorProto.FLOAT, [1, 24, 2, 7, 12]),
+            helper.make_tensor_value_info("vit_delta", TensorProto.FLOAT, [1, 168, 2048]),
+        ],
+        [
+            helper.make_tensor_value_info("rgb_base", TensorProto.FLOAT, [1, 3, 4, 108, 192]),
+            helper.make_tensor_value_info("vit_z1_tokens", TensorProto.FLOAT, [1, 84, 2048]),
+        ],
+        [
+            helper.make_node("ReduceMean", ["z_pair"], ["dm"], axes=[1, 2, 3, 4], keepdims=1),
+            helper.make_node("Sigmoid", ["dm"], ["ds"]),
+            helper.make_node("Expand", ["ds", "sclip"], ["rgb_base"]),
+            helper.make_node("Slice", ["vit_delta", "c0", "c84", "c1"], ["vit_z1_tokens"]),
+        ],
+        [
+            numpy_helper.from_array(np.array([1, 3, 4, 108, 192], np.int64), "sclip"),
+            numpy_helper.from_array(np.array([0], np.int64), "c0"),
+            numpy_helper.from_array(np.array([84], np.int64), "c84"),
+            numpy_helper.from_array(np.array([1], np.int64), "c1"),
+        ],
+    )
+
+    # 4. px_enhancer -> rgb_v2
+    files["px_enhancer.onnx"] = _save(
+        "px_enhancer",
+        [
+            helper.make_tensor_value_info("rgb_base", TensorProto.FLOAT, [1, 3, 4, 108, 192]),
+            helper.make_tensor_value_info("w_main", TensorProto.FLOAT, [1, 24, 7, 12]),
+            helper.make_tensor_value_info("rx_lat_feat", TensorProto.FLOAT, [1, 64, 7, 12]),
+            helper.make_tensor_value_info("vit_z1_tokens", TensorProto.FLOAT, [1, 84, 2048]),
+            helper.make_tensor_value_info("prev_rgb_last", TensorProto.FLOAT, [1, 3, 108, 192]),
+            helper.make_tensor_value_info("prev_conf", TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info("curr_conf", TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info("has_state", TensorProto.FLOAT, [1, 1]),
+        ],
+        [helper.make_tensor_value_info("rgb_v2", TensorProto.FLOAT, [1, 3, 4, 108, 192])],
+        [helper.make_node("Identity", ["rgb_base"], ["rgb_v2"])],
+    )
+
+    # 5. tflow_vae_enc -> z_cond
+    files["tflow_vae_enc.onnx"] = _save(
+        "tflow_vae_enc",
+        [helper.make_tensor_value_info("rgb_v2", TensorProto.FLOAT, [1, 3, 4, 108, 192])],
+        [helper.make_tensor_value_info("z_cond", TensorProto.FLOAT, [1, 4, 4, 28, 48])],
+        [
+            helper.make_node("ReduceMean", ["rgb_v2"], ["rm"], axes=[1, 2, 3, 4], keepdims=1),
+            helper.make_node("Expand", ["rm", "szc"], ["z_cond"]),
+        ],
+        [numpy_helper.from_array(np.array([1, 4, 4, 28, 48], np.int64), "szc")],
+    )
+
+    # 6. tflow_ctx -> (ctx_5f, w_up5)
+    files["tflow_ctx.onnx"] = _save(
+        "tflow_ctx",
+        [
+            helper.make_tensor_value_info("w_main", TensorProto.FLOAT, [1, 24, 7, 12]),
+            helper.make_tensor_value_info("rx_lat_feat", TensorProto.FLOAT, [1, 64, 7, 12]),
+            helper.make_tensor_value_info("vit_z1_tokens", TensorProto.FLOAT, [1, 84, 2048]),
+        ],
+        [
+            helper.make_tensor_value_info("ctx_5f", TensorProto.FLOAT, [5, 100, 1024]),
+            helper.make_tensor_value_info("w_up5", TensorProto.FLOAT, [1, 2, 5, 28, 48]),
+        ],
+        [
+            helper.make_node("ReduceMean", ["w_main"], ["wm"], axes=[1, 2, 3], keepdims=1),
+            helper.make_node("Reshape", ["wm", "s111"], ["wm3"]),
+            helper.make_node("Expand", ["wm3", "sctx"], ["ctx_5f"]),
+            helper.make_node("Reshape", ["wm", "s11111"], ["wm5"]),
+            helper.make_node("Expand", ["wm5", "swu"], ["w_up5"]),
+        ],
+        [
+            numpy_helper.from_array(np.array([1, 1, 1], np.int64), "s111"),
+            numpy_helper.from_array(np.array([5, 100, 1024], np.int64), "sctx"),
+            numpy_helper.from_array(np.array([1, 1, 1, 1, 1], np.int64), "s11111"),
+            numpy_helper.from_array(np.array([1, 2, 5, 28, 48], np.int64), "swu"),
+        ],
+    )
+
+    # 7. tflow_unet -> delta_5f
+    files["tflow_unet.onnx"] = _save(
+        "tflow_unet",
+        [
+            helper.make_tensor_value_info("z_5f", TensorProto.FLOAT, [1, 4, 5, 28, 48]),
+            helper.make_tensor_value_info("z_cond_5f", TensorProto.FLOAT, [1, 4, 5, 28, 48]),
+            helper.make_tensor_value_info("w_up5", TensorProto.FLOAT, [1, 2, 5, 28, 48]),
+            helper.make_tensor_value_info("hp_map", TensorProto.FLOAT, [1, 1, 5, 28, 48]),
+            helper.make_tensor_value_info("ctx_5f", TensorProto.FLOAT, [5, 100, 1024]),
+            helper.make_tensor_value_info("ts_val", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("step_id_val", TensorProto.FLOAT, [1]),
+        ],
+        [helper.make_tensor_value_info("delta_5f", TensorProto.FLOAT, [1, 4, 5, 28, 48])],
+        [helper.make_node("Mul", ["z_5f", "k01"], ["delta_5f"])],
+        [numpy_helper.from_array(np.array([0.1], np.float32), "k01")],
+    )
+
+    # 8. tflow_vae_dec -> rgb_2x (1, 3, 4, 216, 384)
+    files["tflow_vae_dec.onnx"] = _save(
+        "tflow_vae_dec",
+        [helper.make_tensor_value_info("z_out_4f", TensorProto.FLOAT, [1, 4, 4, 28, 48])],
+        [helper.make_tensor_value_info("rgb_2x", TensorProto.FLOAT, [1, 3, 4, 216, 384])],
+        [
+            helper.make_node("ReduceMean", ["z_out_4f"], ["zm"], axes=[1, 2, 3, 4], keepdims=1),
+            helper.make_node("Sigmoid", ["zm"], ["zs"]),
+            helper.make_node("Expand", ["zs", "s2x"], ["rgb_2x"]),
+        ],
+        [numpy_helper.from_array(np.array([1, 3, 4, 216, 384], np.int64), "s2x")],
+    )
+
+    (folder / "manifest.json").write_text(
+        json.dumps({"format": VIDEO_ONNX_V2_FORMAT, "output_resolution": [384, 216], "files": files}, indent=2),
+        encoding="utf-8",
+    )
+
+
+def test_onnx_h3_video_v2_tflow_bundle_roundtrip(tmp_path):
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from aetv import bbfm_station as station
+    from aetv.bbfm_video import load_video_codec
+    from aetv.bbfm_video_onnx import check_video_bundle, is_video_onnx_bundle
+
+    bundle = tmp_path / "h3-v2-tflow-onnx"
+    bundle.mkdir()
+    _write_synthetic_h3_v2_tflow_onnx_bundle(bundle)
+
+    assert is_video_onnx_bundle(bundle)
+    check_video_bundle(bundle, verify=True)
+
+    tx_codec = load_video_codec(checkpoint=bundle, device="cpu", encode=True)
+    rx_codec = load_video_codec(checkpoint=bundle, device="cpu", encode=False)
+    gop0 = np.full((VIDEO_GOP_FRAMES, VIDEO_HEIGHT, VIDEO_WIDTH, 3), 102, dtype=np.uint8)
+    gop1 = np.full((VIDEO_GOP_FRAMES, VIDEO_HEIGHT, VIDEO_WIDTH, 3), 102, dtype=np.uint8)
+    y0 = tx_codec.encode_gop(gop0)
+    y1 = tx_codec.encode_gop(gop1)
+    assert np.isclose(float(y1[0] - y0[0]), 0.25, atol=1e-4)
+
+    rec0 = rx_codec.decode_gop(y0)
+    assert rec0.shape == (VIDEO_GOP_FRAMES, 216, 384, 3) and rec0.dtype == np.uint8
+    assert rx_codec._rx_prev_z_tflow is not None
+    rx_codec.reset()
+    assert rx_codec._rx_prev_z_tflow is None
+
+    bench = station.Station()
+    settings = station.StationSettings(str(bundle), mode="h3video", compute="cpu")
+    pcm = b"".join(encode_video_stream(tx_codec, iter([gop0, gop1]), drive=0.90))
+    chunks = [pcm[i : i + 800] for i in range(0, len(pcm), 800)]
+    received = list(
+        bench.listen(settings, lambda: False, lambda _m: None, lambda _r: None, pcm=chunks)
+    )
+    assert len(received) == 2
+    assert received[0].shape == (VIDEO_GOP_FRAMES, 216, 384, 3)

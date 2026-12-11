@@ -1,4 +1,4 @@
-"""ONNX Runtime (DirectML / CUDA / CPU) inference for 192x108 @ 4 fps H3 BBFM video."""
+"""ONNX Runtime (DirectML / CUDA / CPU) inference for 192x108 / 384x216 @ 4 fps H3 BBFM video."""
 
 from __future__ import annotations
 
@@ -11,11 +11,15 @@ import numpy as np
 from .bbfm_inference import PROVIDERS, _DML_LOCK, _digest, select_provider, session_for
 
 VIDEO_ONNX_FORMAT = "aetv-h3-video-onnx-v1"
+VIDEO_ONNX_V2_FORMAT = "aetv-h3-video-onnx-v2"
+SUPPORTED_VIDEO_ONNX_FORMATS = (VIDEO_ONNX_FORMAT, VIDEO_ONNX_V2_FORMAT)
 VIDEO_HEIGHT = 108
 VIDEO_WIDTH = 192
 VIDEO_GOP_FRAMES = 4
 VIDEO_LATENTS = 2816
 REQUIRED_VIDEO_MODELS = ("mobile_tx", "mobile_anchor", "rx_denoiser", "vit_decoder")
+REQUIRED_VIDEO_V2_MODELS = ("tx_v2", "rx_denoiser", "vit_decoder", "px_enhancer")
+TFLOW_RX_MODELS = ("tflow_vae_enc", "tflow_ctx", "tflow_unet", "tflow_vae_dec")
 
 
 def is_video_onnx_bundle(path: str | Path | None) -> bool:
@@ -29,11 +33,28 @@ def is_video_onnx_bundle(path: str | Path | None) -> bool:
     if manifest_path.is_file():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if manifest.get("format") == VIDEO_ONNX_FORMAT:
+            if manifest.get("format") in SUPPORTED_VIDEO_ONNX_FORMATS:
                 return True
         except (OSError, ValueError, TypeError):
             pass
-    return all((folder / f"{name}.onnx").is_file() for name in REQUIRED_VIDEO_MODELS)
+    return all((folder / f"{name}.onnx").is_file() for name in REQUIRED_VIDEO_MODELS) or all(
+        (folder / f"{name}.onnx").is_file() for name in REQUIRED_VIDEO_V2_MODELS
+    )
+
+
+def _bundle_version_for(folder: Path, manifest: dict | None) -> int:
+    if manifest is not None:
+        fmt = manifest.get("format")
+        if fmt == VIDEO_ONNX_V2_FORMAT:
+            return 2
+        if fmt == VIDEO_ONNX_FORMAT:
+            return 1
+        raise ValueError(
+            f"Unsupported H3 Video ONNX format {fmt!r}; expected one of {SUPPORTED_VIDEO_ONNX_FORMATS!r}."
+        )
+    if all((folder / f"{name}.onnx").is_file() for name in REQUIRED_VIDEO_V2_MODELS):
+        return 2
+    return 1
 
 
 def check_video_bundle(folder: str | Path, *, verify: bool = False) -> Path:
@@ -42,21 +63,22 @@ def check_video_bundle(folder: str | Path, *, verify: bool = False) -> Path:
     if not root.is_dir():
         raise FileNotFoundError(f"H3 Video ONNX model folder not found: {root}")
 
-    for name in REQUIRED_VIDEO_MODELS:
-        model_file = root / f"{name}.onnx"
-        if not model_file.is_file():
-            raise FileNotFoundError(f"Missing {model_file.name} in H3 Video ONNX folder: {root}")
-
+    manifest = None
     manifest_path = root / "manifest.json"
     if manifest_path.is_file():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ValueError(f"Unreadable H3 Video ONNX manifest: {manifest_path}") from exc
-        if manifest.get("format") != VIDEO_ONNX_FORMAT:
-            raise ValueError(
-                f"Unsupported H3 Video ONNX format {manifest.get('format')!r}; expected {VIDEO_ONNX_FORMAT!r}."
-            )
+
+    version = _bundle_version_for(root, manifest)
+    required = REQUIRED_VIDEO_V2_MODELS if version == 2 else REQUIRED_VIDEO_MODELS
+    for name in required:
+        model_file = root / f"{name}.onnx"
+        if not model_file.is_file():
+            raise FileNotFoundError(f"Missing {model_file.name} in H3 Video ONNX folder: {root}")
+
+    if manifest is not None:
         files = manifest.get("files", {})
         for rel, expected_sha in files.items():
             file = root / rel
@@ -68,7 +90,7 @@ def check_video_bundle(folder: str | Path, *, verify: bool = False) -> Path:
 
 
 class OnnxH3VideoCodec:
-    """Stateful ONNX Runtime (DirectML / CUDA / CPU) codec matching H3BBFMCodec."""
+    """Stateful ONNX Runtime (DirectML / CUDA / CPU) codec matching H3BBFMCodec (+ TFlow-RX V3-HR)."""
 
     def __init__(
         self,
@@ -80,47 +102,79 @@ class OnnxH3VideoCodec:
         import onnxruntime as ort
 
         self.folder = check_video_bundle(folder)
+        manifest = None
+        manifest_path = self.folder / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.bundle_version = _bundle_version_for(self.folder, manifest)
         self.provider = select_provider(ort, device)
         self.encode_mode = encode
 
-        self.tx_session = (
-            session_for(ort, self.folder / "mobile_tx.onnx", self.provider)
-            if encode in (None, True)
-            else None
-        )
-        self.denoiser_session = (
-            session_for(ort, self.folder / "rx_denoiser.onnx", self.provider)
-            if encode in (None, False)
-            else None
-        )
-        self.anchor_session = (
-            session_for(ort, self.folder / "mobile_anchor.onnx", self.provider)
-            if encode in (None, False)
-            else None
-        )
-        self.decoder_session = (
-            session_for(ort, self.folder / "vit_decoder.onnx", self.provider)
-            if encode in (None, False)
-            else None
-        )
-        px_refiner_path = self.folder / "px_refiner.onnx"
-        self.refiner_session = (
-            session_for(ort, px_refiner_path, self.provider)
-            if encode in (None, False) and px_refiner_path.is_file()
-            else None
-        )
+        self.tx_session = None
+        self.denoiser_session = None
+        self.anchor_session = None
+        self.decoder_session = None
+        self.refiner_session = None
+        self.px_enhancer_session = None
+        self.tflow_vae_enc_session = None
+        self.tflow_ctx_session = None
+        self.tflow_unet_session = None
+        self.tflow_vae_dec_session = None
+
+        if self.bundle_version == 2:
+            # TX and RX both use tx_v2.onnx (RX reuses it as causal single-frame anchor).
+            self.tx_session = session_for(ort, self.folder / "tx_v2.onnx", self.provider)
+            if encode in (None, False):
+                self.denoiser_session = session_for(ort, self.folder / "rx_denoiser.onnx", self.provider)
+                self.decoder_session = session_for(ort, self.folder / "vit_decoder.onnx", self.provider)
+                self.px_enhancer_session = session_for(ort, self.folder / "px_enhancer.onnx", self.provider)
+                if all((self.folder / f"{name}.onnx").is_file() for name in TFLOW_RX_MODELS):
+                    self.tflow_vae_enc_session = session_for(ort, self.folder / "tflow_vae_enc.onnx", self.provider)
+                    self.tflow_ctx_session = session_for(ort, self.folder / "tflow_ctx.onnx", self.provider)
+                    self.tflow_unet_session = session_for(ort, self.folder / "tflow_unet.onnx", self.provider)
+                    self.tflow_vae_dec_session = session_for(ort, self.folder / "tflow_vae_dec.onnx", self.provider)
+        else:
+            self.tx_session = (
+                session_for(ort, self.folder / "mobile_tx.onnx", self.provider)
+                if encode in (None, True)
+                else None
+            )
+            self.denoiser_session = (
+                session_for(ort, self.folder / "rx_denoiser.onnx", self.provider)
+                if encode in (None, False)
+                else None
+            )
+            self.anchor_session = (
+                session_for(ort, self.folder / "mobile_anchor.onnx", self.provider)
+                if encode in (None, False)
+                else None
+            )
+            self.decoder_session = (
+                session_for(ort, self.folder / "vit_decoder.onnx", self.provider)
+                if encode in (None, False)
+                else None
+            )
+            px_refiner_path = self.folder / "px_refiner.onnx"
+            self.refiner_session = (
+                session_for(ort, px_refiner_path, self.provider)
+                if encode in (None, False) and px_refiner_path.is_file()
+                else None
+            )
 
         self._tx_last_frame: np.ndarray | None = None
+        self._tx_prev_z1 = np.zeros((1, 24, 7, 12), dtype=np.float32)
         self._rx_prev_z0 = np.zeros((1, 24, 7, 12), dtype=np.float32)
         self._rx_prev_z1 = np.zeros((1, 24, 7, 12), dtype=np.float32)
+        self._rx_prev_h = np.zeros((1, 64, 7, 12), dtype=np.float32)
         self._rx_prev_conf = np.zeros((1, 1), dtype=np.float32)
         self._rx_has_state = np.zeros((1, 1), dtype=np.float32)
         self._rx_prev_rgb_last = np.zeros((1, 3, VIDEO_HEIGHT, VIDEO_WIDTH), dtype=np.float32)
+        self._rx_prev_z_tflow: np.ndarray | None = None
 
         # Warm up active sessions so DirectML/CUDA shaders compile before live OTA traffic.
-        if self.tx_session is not None:
+        if encode in (None, True) and self.tx_session is not None:
             self.encode_gop(np.zeros((VIDEO_GOP_FRAMES, VIDEO_HEIGHT, VIDEO_WIDTH, 3), dtype=np.uint8))
-        if self.decoder_session is not None:
+        if encode in (None, False) and self.decoder_session is not None:
             self.decode_gop(
                 np.zeros(VIDEO_LATENTS, dtype=np.float32),
                 np.ones(VIDEO_LATENTS, dtype=np.float32),
@@ -129,11 +183,14 @@ class OnnxH3VideoCodec:
 
     def reset(self) -> None:
         self._tx_last_frame = None
+        self._tx_prev_z1.fill(0.0)
         self._rx_prev_z0.fill(0.0)
         self._rx_prev_z1.fill(0.0)
+        self._rx_prev_h.fill(0.0)
         self._rx_prev_conf.fill(0.0)
         self._rx_has_state.fill(0.0)
         self._rx_prev_rgb_last.fill(0.0)
+        self._rx_prev_z_tflow = None
 
     def _run_session(self, session, inputs: dict[str, np.ndarray]) -> list[np.ndarray]:
         feed = {}
@@ -148,9 +205,13 @@ class OnnxH3VideoCodec:
             raise RuntimeError("H3 Video ONNX inference returned non-finite values.")
         return cast
 
+    def _run_session_dict(self, session, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        outs = self._run_session(session, inputs)
+        return {meta.name: val for meta, val in zip(session.get_outputs(), outs)}
+
     def encode_gop(self, frames: np.ndarray) -> np.ndarray:
         """Encode `(4, 108, 192, 3)` uint8 RGB frames -> `(2816,)` float32 latents."""
-        if self.tx_session is None:
+        if self.encode_mode is False or self.tx_session is None:
             raise RuntimeError("This OnnxH3VideoCodec instance was loaded for RX only.")
         arr = np.asarray(frames)
         if arr.shape != (VIDEO_GOP_FRAMES, VIDEO_HEIGHT, VIDEO_WIDTH, 3):
@@ -163,26 +224,168 @@ class OnnxH3VideoCodec:
         if self._tx_last_frame is None:
             hs = np.zeros((1, 1), dtype=np.float32)
             anchor = cur[:, :, 0:1]
+            pz1 = np.zeros_like(self._tx_prev_z1)
+            hpz1 = np.zeros((1, 1), dtype=np.float32)
         else:
             seam_mad = float(np.mean(np.abs(cur[:, :, 0:1] - self._tx_last_frame)))
             if seam_mad <= 0.18:
                 hs = np.ones((1, 1), dtype=np.float32)
                 anchor = self._tx_last_frame
+                pz1 = self._tx_prev_z1
+                hpz1 = np.ones((1, 1), dtype=np.float32)
             else:
                 hs = np.zeros((1, 1), dtype=np.float32)
                 anchor = cur[:, :, 0:1]
+                pz1 = np.zeros_like(self._tx_prev_z1)
+                hpz1 = np.zeros((1, 1), dtype=np.float32)
 
         win5 = np.concatenate([anchor, cur], axis=2)
-        y_tx = self._run_session(self.tx_session, {"win5": win5, "hs": hs})[0]
+        if self.bundle_version == 2:
+            tx_outs = self._run_session_dict(
+                self.tx_session,
+                {"win5": win5, "hs": hs, "prev_z1": pz1, "has_prev_z1": hpz1},
+            )
+            y_tx = tx_outs["y_tx"]
+            self._tx_prev_z1 = tx_outs["z1_norm"].copy()
+        else:
+            y_tx = self._run_session(self.tx_session, {"win5": win5, "hs": hs})[0]
         self._tx_last_frame = cur[:, :, -1:].copy()
         return y_tx[0].astype(np.float32, copy=False).reshape(VIDEO_LATENTS)
+
+    def _decode_gop_v2(self, y_vec: np.ndarray, w_vec: np.ndarray, curr_conf: np.ndarray) -> np.ndarray:
+        assert self.denoiser_session is not None
+        assert self.decoder_session is not None
+        assert self.px_enhancer_session is not None
+        assert self.tx_session is not None
+
+        den = self._run_session_dict(
+            self.denoiser_session,
+            {
+                "y_rx": y_vec,
+                "w_rx": w_vec,
+                "prev_z0": self._rx_prev_z0,
+                "prev_z1": self._rx_prev_z1,
+                "prev_h": self._rx_prev_h,
+                "prev_conf": self._rx_prev_conf,
+                "has_state": self._rx_has_state,
+            },
+        )
+        z_pair = den["z_pair"]
+        z1_clean = den["z1_clean"]
+        next_h = den["next_h"]
+        rx_lat_feat = den["rx_lat_feat"]
+        vit_delta = den["vit_delta"]
+
+        dec = self._run_session_dict(
+            self.decoder_session,
+            {"z_pair": z_pair, "vit_delta": vit_delta},
+        )
+        rgb_base = np.clip(dec["rgb_base"], 0.0, 1.0)
+        vit_z1_tokens = dec["vit_z1_tokens"]
+
+        w_main = w_vec[:, :2016].reshape(1, 24, 7, 12)
+        px = self._run_session_dict(
+            self.px_enhancer_session,
+            {
+                "rgb_base": rgb_base,
+                "w_main": w_main,
+                "rx_lat_feat": rx_lat_feat,
+                "vit_z1_tokens": vit_z1_tokens,
+                "prev_rgb_last": self._rx_prev_rgb_last,
+                "prev_conf": self._rx_prev_conf,
+                "curr_conf": curr_conf,
+                "has_state": self._rx_has_state,
+            },
+        )
+        rgb_v2 = np.clip(px["rgb_v2"], 0.0, 1.0)
+
+        # Causal H3 encoder frame-0 single-frame anchor reuse
+        anchor_win5 = np.repeat(rgb_v2[:, :, -1:, :, :], 5, axis=2)
+        zeros_11 = np.zeros((1, 1), dtype=np.float32)
+        zeros_z = np.zeros((1, 24, 7, 12), dtype=np.float32)
+        next_z0 = self._run_session_dict(
+            self.tx_session,
+            {"win5": anchor_win5, "hs": zeros_11, "prev_z1": zeros_z, "has_prev_z1": zeros_11},
+        )["z0_norm"]
+
+        if self.tflow_unet_session is not None:
+            assert self.tflow_vae_enc_session is not None
+            assert self.tflow_ctx_session is not None
+            assert self.tflow_vae_dec_session is not None
+            z_cond = self._run_session_dict(self.tflow_vae_enc_session, {"rgb_v2": rgb_v2})["z_cond"]
+            ctx_outs = self._run_session_dict(
+                self.tflow_ctx_session,
+                {"w_main": w_main, "rx_lat_feat": rx_lat_feat, "vit_z1_tokens": vit_z1_tokens},
+            )
+            ctx_5f = ctx_outs["ctx_5f"]
+            w_up5 = ctx_outs["w_up5"]
+
+            if self._rx_prev_z_tflow is None:
+                hp_val = 0.0
+                z_anchor = z_cond[:, :, 0:1]
+            else:
+                hp_val = 1.0
+                z_anchor = self._rx_prev_z_tflow
+
+            z_cond_5f = np.concatenate([z_anchor, z_cond], axis=2)
+            hp_map = np.full((1, 1, 5, 28, 48), hp_val, dtype=np.float32)
+
+            d1 = self._run_session_dict(
+                self.tflow_unet_session,
+                {
+                    "z_5f": z_cond_5f,
+                    "z_cond_5f": z_cond_5f,
+                    "w_up5": w_up5,
+                    "hp_map": hp_map,
+                    "ctx_5f": ctx_5f,
+                    "ts_val": np.array([500.0], dtype=np.float32),
+                    "step_id_val": np.array([0.0], dtype=np.float32),
+                },
+            )["delta_5f"]
+            z_mid_4f = z_cond + 0.5 * d1[:, :, 1:]
+            z_mid_5f = np.concatenate([z_anchor, z_mid_4f], axis=2)
+
+            d2 = self._run_session_dict(
+                self.tflow_unet_session,
+                {
+                    "z_5f": z_mid_5f,
+                    "z_cond_5f": z_cond_5f,
+                    "w_up5": w_up5,
+                    "hp_map": hp_map,
+                    "ctx_5f": ctx_5f,
+                    "ts_val": np.array([250.0], dtype=np.float32),
+                    "step_id_val": np.array([1.0], dtype=np.float32),
+                },
+            )["delta_5f"]
+            z_out_4f = z_mid_4f + 0.5 * d2[:, :, 1:]
+            self._rx_prev_z_tflow = z_out_4f[:, :, -1:].copy()
+            rgb_out = np.clip(
+                self._run_session_dict(self.tflow_vae_dec_session, {"z_out_4f": z_out_4f})["rgb_2x"],
+                0.0,
+                1.0,
+            )
+        else:
+            rgb_out = rgb_v2
+
+        self._rx_prev_z0 = next_z0.copy()
+        self._rx_prev_z1 = z1_clean.copy()
+        self._rx_prev_h = next_h.copy()
+        self._rx_prev_conf = curr_conf
+        self._rx_has_state.fill(1.0)
+        self._rx_prev_rgb_last = rgb_v2[:, :, -1, :, :].copy()
+
+        uint8_frames = np.round(rgb_out[0] * 255.0).clip(0.0, 255.0).astype(np.uint8)
+        return np.ascontiguousarray(np.transpose(uint8_frames, (1, 2, 3, 0)))
 
     def decode_gop(
         self, y_rx: np.ndarray, w_rx: np.ndarray | None = None
     ) -> np.ndarray:
-        """Decode `(2816,)` latents + weights -> `(4, 108, 192, 3)` uint8 RGB frames."""
-        if self.denoiser_session is None or self.decoder_session is None or self.anchor_session is None:
+        """Decode `(2816,)` latents + weights -> `(4, H, W, 3)` uint8 RGB frames (`384x216` for V2 TFlow)."""
+        if self.denoiser_session is None or self.decoder_session is None:
             raise RuntimeError("This OnnxH3VideoCodec instance was loaded for TX only.")
+        if self.bundle_version == 1 and self.anchor_session is None:
+            raise RuntimeError("This OnnxH3VideoCodec instance was loaded for TX only.")
+
         y_vec = np.asarray(y_rx, dtype=np.float32).reshape(1, VIDEO_LATENTS)
         if w_rx is None:
             w_vec = np.ones_like(y_vec)
@@ -193,6 +396,9 @@ class OnnxH3VideoCodec:
         y_vec = np.where(finite, np.clip(y_vec, -20.0, 20.0), 0.0)
         w_vec = np.where(finite, np.clip(w_vec, 0.0, 1.0), 0.0)
         curr_conf = np.array([[float(np.mean(w_vec))]], dtype=np.float32)
+
+        if self.bundle_version == 2:
+            return self._decode_gop_v2(y_vec, w_vec, curr_conf)
 
         den_outs = self._run_session(
             self.denoiser_session,

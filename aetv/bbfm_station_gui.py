@@ -21,7 +21,7 @@ from .gui.waterfall import Waterfall
 MODES = {
     "kvae": "KVAE-Audio · High quality",
     "rade": "RADE BBFM · LMR60",
-    "h3video": "H3 Video · 192×108 @ 4 fps",
+    "h3video": "H3 Video · 384×216 @ 4 fps",
 }
 COMPUTE = {"auto": "Automatic (GPU preferred)", "directml": "DirectML", "cuda": "CUDA", "cpu": "CPU"}
 PROVIDER_NAMES = {
@@ -98,7 +98,7 @@ class VideoDisplay(QFrame):
         self.setMinimumHeight(216)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
-        self.screen = QLabel("Waiting for H3 video (192×108 @ 4 fps)…", alignment=Qt.AlignmentFlag.AlignCenter)
+        self.screen = QLabel("Waiting for H3 video (384×216 @ 4 fps)…", alignment=Qt.AlignmentFlag.AlignCenter)
         self.screen.setStyleSheet("background:#0b121a; color:#8ca3b5; border-radius:4px;")
         self.screen.setMinimumHeight(200)
         layout.addWidget(self.screen, 1)
@@ -112,7 +112,7 @@ class VideoDisplay(QFrame):
         self._queue.clear()
         self._current = None
         self.screen.setPixmap(QPixmap())
-        self.screen.setText("Waiting for H3 video (192×108 @ 4 fps)…")
+        self.screen.setText("Waiting for H3 video (384×216 @ 4 fps)…")
 
     @Slot(object)
     def enqueue_gop(self, gop):
