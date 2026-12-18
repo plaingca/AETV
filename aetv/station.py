@@ -46,7 +46,7 @@ from .av_playout import PairedAVPlayout
 from .codec import AETVCodec, resolve_checkpoint
 from .clip_cache import prepared_clip_path, load_prepared_clip, save_prepared_clip
 from .config import AETV_MODES, AETVModeSpec
-from .kiwi import KiwiCapture
+from .kiwi import KiwiCapture, USB_MAX_PASSBAND_HZ
 from .flex import FlexVitaSession
 from .hfchannel import CHANNEL_PROFILES, StreamingChannelEmulator
 from .hf_video import HFVideoReceiver, modulate_hf_video_chunks
@@ -1773,19 +1773,26 @@ class RxEngine:
             self._debug_log = _JsonlRecorder(prefix.with_suffix(".modem.jsonl"))
             self.station.log(f"RX modem debug: {self._debug_log.path}")
             if settings.rx_source == "kiwi":
-                self._iq_recorder = _KiwiIqRecorder(
-                    prefix,
-                    {
-                        "started_at": time.time(),
-                        "host": settings.kiwi_host,
-                        "dial_mhz": settings.kiwi_dial_mhz,
-                        "iq_center_khz": codec.mode.geometry.fcenter_hz / 1000.0
-                        + settings.kiwi_dial_mhz * 1000.0,
-                        "mode": codec.mode.name,
-                        "destination_rate": capture_rate,
-                    },
-                )
-                self.station.log(f"Kiwi IQ debug: {prefix.with_suffix('.iq.wav')}")
+                kiwi_usb = codec.mode.geometry.tx_bandpass[1] <= USB_MAX_PASSBAND_HZ
+                if kiwi_usb:
+                    self._soundcard_recorder = _PcmWaveRecorder(
+                        prefix.with_suffix(".audio.wav"), capture_rate
+                    )
+                    self.station.log(f"Kiwi USB audio debug: {self._soundcard_recorder.path}")
+                else:
+                    self._iq_recorder = _KiwiIqRecorder(
+                        prefix,
+                        {
+                            "started_at": time.time(),
+                            "host": settings.kiwi_host,
+                            "dial_mhz": settings.kiwi_dial_mhz,
+                            "iq_center_khz": codec.mode.geometry.fcenter_hz / 1000.0
+                            + settings.kiwi_dial_mhz * 1000.0,
+                            "mode": codec.mode.name,
+                            "destination_rate": capture_rate,
+                        },
+                    )
+                    self.station.log(f"Kiwi IQ debug: {prefix.with_suffix('.iq.wav')}")
             elif settings.rx_source in {"soundcard", "pluto", "rtlsdr", "hackrf"}:
                 self._soundcard_recorder = _PcmWaveRecorder(
                     prefix.with_suffix(".audio.wav"), capture_rate
@@ -1829,18 +1836,24 @@ class RxEngine:
                 raise
             self._on_ring(self._sdr.preview)
         elif settings.rx_source == "kiwi":
+            kiwi_sink = (
+                _RecordingSink(self.ring, self._soundcard_recorder)
+                if self._soundcard_recorder is not None
+                else self.ring
+            )
             self._kiwi = KiwiCapture(
                 host=settings.kiwi_host,
                 dial_mhz=settings.kiwi_dial_mhz,
                 fcenter_hz=codec.mode.geometry.fcenter_hz,
                 dst_rate=capture_rate,
-                ring=self.ring,
+                ring=kiwi_sink,
                 user=settings.kiwi_user or settings.callsign,
                 password=settings.kiwi_password,
                 on_status=self._on_kiwi_status,
                 on_error=self._on_error,
                 on_discontinuity=self._on_kiwi_discontinuity,
                 on_iq=self._record_kiwi_iq,
+                passband_hz=codec.mode.geometry.tx_bandpass,
             )
             self._kiwi.start()
         elif settings.rx_source == "flex":

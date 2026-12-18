@@ -831,8 +831,10 @@ class ReceivePanel(QWidget):
         for item in shown:
             if item.offline != "no":
                 mark = "offline"
-            elif item.ext_api <= 0:
-                mark = "browser only"
+            elif item.ext_api == 0:
+                mark = "browser only (ext_api=0)"
+            elif item.ext_api is None:
+                mark = "full · legacy API" if item.free <= 0 else "legacy API"
             elif item.free <= 0:
                 mark = f"full · API {item.ext_api}"
             else:
