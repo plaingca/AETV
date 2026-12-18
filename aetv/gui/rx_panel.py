@@ -243,6 +243,7 @@ class _RfPairThread(QThread):
 
 
 class ReceivePanel(QWidget):
+    mapPickerRequested = Signal()
     pathPlannerRequested = Signal()
     statusChanged = Signal(str)
     listeningChanged = Signal(bool)
@@ -343,7 +344,11 @@ class ReceivePanel(QWidget):
             self._start_after_kiwi_pick = True
             self.status.setText("waiting for the best RF path…")
             return False
-        if self.source.currentData() == "kiwi" and self.auto_kiwi.isChecked():
+        if (
+            self.source.currentData() == "kiwi"
+            and self.auto_kiwi.isChecked()
+            and not self.kiwi_host.text().strip()
+        ):
             if self._kiwi_thread is not None and self._kiwi_thread.isRunning():
                 self._start_after_kiwi_pick = True
                 self.status.setText("waiting for the best Kiwi path…")
@@ -466,10 +471,13 @@ class ReceivePanel(QWidget):
         self.raw_input_meter = AudioLevelMeter("Raw receiver input waveform")
         self.from_radio_meter = AudioLevelMeter("Filtered from-radio program audio")
         self.kiwi_host = QLineEdit()
-        self.kiwi_host.setMinimumWidth(190)
-        self.kiwi_host.setPlaceholderText("Paste http://host:8073/ or host:port")
+        self.kiwi_host.setMinimumWidth(160)
+        self.kiwi_host.setPlaceholderText("Paste http://host:8073/ or pick on map")
         self.kiwi_host.textEdited.connect(self._on_manual_kiwi_host_edited)
         self.kiwi_host.editingFinished.connect(self._normalize_kiwi_entry)
+        self.kiwi_map_button = QPushButton("Pick on map…")
+        self.kiwi_map_button.setToolTip("Open interactive map to browse and test public KiwiSDRs")
+        self.kiwi_map_button.clicked.connect(self.mapPickerRequested.emit)
         self.kiwi_list = QComboBox()
         self.kiwi_list.setMinimumWidth(180)
         self.kiwi_list.activated.connect(self._apply_kiwi_choice)
@@ -535,6 +543,7 @@ class ReceivePanel(QWidget):
         self.kiwi_label = QLabel("Receiver address")
         row2.addWidget(self.kiwi_label)
         row2.addWidget(self.kiwi_host, 1)
+        row2.addWidget(self.kiwi_map_button)
         row3 = QHBoxLayout()
         self.kiwi_dial_label = QLabel("TX dial")
         row3.addWidget(self.kiwi_dial_label)
@@ -586,6 +595,7 @@ class ReceivePanel(QWidget):
         self.refresh_audio.setVisible(soundcard)
         self.kiwi_label.setVisible(kiwi)
         self.kiwi_host.setVisible(kiwi)
+        self.kiwi_map_button.setVisible(kiwi)
         self.kiwi_list.setVisible(kiwi)
         self.kiwi_dial_label.setVisible(kiwi)
         self.kiwi_dial.setVisible(kiwi)
@@ -778,7 +788,7 @@ class ReceivePanel(QWidget):
         settings.kiwi_dial_mhz = float(self.kiwi_dial.value())
         self._kiwi_force_auto = bool(force_auto)
         self.find_button.setEnabled(False)
-        if not self.listening():
+        if not self.listening() and not self.kiwi_host.text().strip():
             self.start_button.setEnabled(False)
         self.status.setText("ranking live Kiwi paths with P.533…")
         self.kiwi_recommendation.setText("Finding the best available receiver…")
@@ -972,6 +982,34 @@ class ReceivePanel(QWidget):
             "border-radius: 4px; background: #263747; color: white; }"
         )
 
+    def select_kiwi_receiver(self, receiver: KiwiReceiver) -> None:
+        """Pin a receiver chosen from the map or path planner."""
+        self.auto_kiwi.setChecked(False)
+        self._kiwi_force_auto = False
+        self._recommended_receiver = None
+        self.station.settings.kiwi_auto_select = False
+        self.station.settings.kiwi_host = receiver.host
+        self.kiwi_host.setText(receiver.host)
+        index = self.source.findData("kiwi")
+        if index >= 0 and self.source.currentData() != "kiwi":
+            self.source.setCurrentIndex(index)
+        self.set_probe_receiver(receiver)
+        place = receiver.loc or receiver.name or receiver.host
+        kind = "Proxy" if receiver.is_proxy else "Direct"
+        km = f" · {receiver.km:.0f} km" if receiver.km is not None else ""
+        self.kiwi_recommendation.setText(
+            f"Selected receiver: {place}\n{receiver.host} · {kind}{km}"
+        )
+        self.kiwi_recommendation.setStyleSheet(
+            "QLabel { padding: 5px 8px; border: 1px solid #3c754d; "
+            "border-radius: 4px; background: #21402b; color: white; }"
+        )
+        msg = f"selected Kiwi {receiver.host} ({place}{km})"
+        if not self.listening():
+            self.status.setText(msg)
+            self.statusChanged.emit(msg)
+        self.logMessage.emit(msg)
+
     def set_probe_receiver(self, receiver: KiwiReceiver) -> None:
         """Remember exact receiver coordinates for the next matching OTA decode."""
         self._probe_receiver = receiver
@@ -1045,6 +1083,7 @@ class ReceivePanel(QWidget):
             self.input_device,
             self.refresh_audio,
             self.kiwi_host,
+            self.kiwi_map_button,
             self.kiwi_list,
             self.kiwi_dial,
             self.auto_kiwi,

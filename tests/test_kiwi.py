@@ -21,12 +21,15 @@ from aetv.kiwi import (
     _decode_snd_iq,
     _FractionalResampler,
     _clear_redirect_cache,
+    great_circle_km,
     normalize_kiwi_host,
     parse_directory,
     probe_receiver,
+    check_receiver_connection,
 )
 from aetv.gui.rx_panel import ReceivePanel
 from aetv.ringbuffer import RingBuffer
+from aetv.settings import StationSettings
 
 
 def test_receiverbook_directory_is_parsed_without_global_probing():
@@ -773,3 +776,203 @@ def test_rx_panel_formats_legacy_and_browser_only_receivers():
     assert any("browser only (ext_api=0)" in lbl for lbl in labels)
     assert any("API 4" in lbl for lbl in labels)
     assert "2 usable Kiwi paths" in panel.status.text
+
+
+def test_map_projection_and_great_circle_geometry():
+    from aetv.gui.kiwi_map import great_circle_points, latlon_to_mercator, mercator_to_latlon, range_ring_points
+
+    for lat, lon in ((49.2685, -124.7874), (-34.2737, 138.7710), (55.7, 13.0)):
+        x, y = latlon_to_mercator(lat, lon)
+        lat2, lon2 = mercator_to_latlon(x, y)
+        assert abs(lat2 - lat) < 1e-6
+        assert abs(lon2 - lon) < 1e-6
+
+    ring = range_ring_points(49.2685, -124.7874, 1000.0, steps=36)
+    for r_lat, r_lon in ring:
+        assert abs(great_circle_km(49.2685, -124.7874, r_lat, r_lon) - 1000.0) < 1.0
+
+    # Pacific crossing between Tokyo and Port Alberni splits at the antimeridian.
+    segments = great_circle_points(35.68, 139.77, 49.27, -124.79, steps=48)
+    assert len(segments) >= 2
+    for seg in segments:
+        for i in range(1, len(seg)):
+            assert abs(seg[i][1] - seg[i - 1][1]) <= 180.0
+
+
+def test_kiwi_map_dialog_filters_and_selects_receiver():
+    from PySide6.QtCore import QPointF
+    from PySide6.QtWidgets import QApplication
+    from aetv.gui.kiwi_map import KiwiMapDialog
+
+    app = QApplication.instance() or QApplication([])
+    picked = []
+    panel = SimpleNamespace(select_kiwi_receiver=lambda r: picked.append(r))
+    station = SimpleNamespace(settings=StationSettings(kiwi_lat=49.2685, kiwi_lon=-124.7874, callsign="VA7EET"))
+    receivers = [
+        KiwiReceiver(
+            "21264.proxy.kiwisdr.com:8073", loc="Burnaby, BC",
+            lat=49.25, lon=-123.0, ext_api=3, users=2, users_max=8, free=6, offline="no", km=130.0,
+        ),
+        KiwiReceiver(
+            "w7pua-2.ddns.net:8073", loc="Adair Village, Oregon",
+            lat=44.67, lon=-123.22, ext_api=2, users=3, users_max=8, free=5, offline="no", km=524.0,
+        ),
+        KiwiReceiver(
+            "kj6ei.ddns.net:8073", loc="Salt Spring Island, BC",
+            lat=48.8, lon=-123.5, ext_api=0, users=6, users_max=7, free=1, offline="no", km=101.0,
+        ),
+        KiwiReceiver(
+            "full.example:8073", loc="Seattle, WA",
+            lat=47.6, lon=-122.3, ext_api=4, users=4, users_max=4, free=0, offline="no", km=240.0,
+        ),
+    ]
+    dialog = KiwiMapDialog(
+        station, panel, enable_tiles=False, preload_receivers=receivers
+    )
+    dialog.map_widget.resize(640, 480)
+    assert dialog.receiver_list.count() == 2
+    # Direct receiver is sorted first ahead of proxy receiver.
+    assert dialog.receiver_list.item(0).data(256) == "w7pua-2.ddns.net:8073"
+
+    dialog.direct_only.setChecked(True)
+    assert dialog.receiver_list.count() == 1
+    assert dialog.receiver_list.item(0).data(256) == "w7pua-2.ddns.net:8073"
+
+    dialog.direct_only.setChecked(False)
+    dialog.usable_only.setChecked(False)
+    assert dialog.receiver_list.count() == 4
+
+    dialog.search_box.setText("oregon")
+    assert dialog.receiver_list.count() == 1
+
+    sx, sy = dialog.map_widget.latlon_to_screen(44.67, -123.22)
+    hit = dialog.map_widget.pin_at(QPointF(sx, sy))
+    assert hit is not None and hit.host == "w7pua-2.ddns.net:8073"
+
+    dialog.use_selected()
+    assert len(picked) == 1
+    assert picked[0].host == "w7pua-2.ddns.net:8073"
+    dialog.close()
+    app.processEvents()
+
+
+def test_receiver_connection_reports_ready_and_proxy_refusal(monkeypatch):
+    import websockets
+
+    class ReadyWs:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def send(self, _msg):
+            pass
+
+        async def recv(self):
+            return b"MSG sample_rate=11998.9"
+
+    monkeypatch.setattr(
+        "aetv.kiwi.probe_receiver",
+        lambda *_a: KiwiReceiver("w7pua-2.ddns.net:8073", ext_api=2, users=4, users_max=8, free=4, offline="no"),
+    )
+    monkeypatch.setattr(websockets, "connect", lambda *_a, **_kw: ReadyWs())
+    ok, msg = check_receiver_connection("w7pua-2.ddns.net:8073")
+    assert ok is True
+    assert "Ready" in msg and "4/8 free" in msg
+
+    monkeypatch.setattr(
+        "aetv.kiwi.probe_receiver",
+        lambda *_a: KiwiReceiver("kj6ei.ddns.net:8073", ext_api=0, users=1, users_max=7, free=6, offline="no"),
+    )
+    ok_ext, msg_ext = check_receiver_connection("kj6ei.ddns.net:8073")
+    assert ok_ext is False
+    assert "ext_api=0" in msg_ext
+
+    monkeypatch.setattr("aetv.kiwi.probe_receiver", lambda *_a: None)
+
+    def raise_refused(*_a, **_kw):
+        raise ConnectionRefusedError(111, "Connection refused")
+
+    monkeypatch.setattr(websockets, "connect", raise_refused)
+    ok_proxy, msg_proxy = check_receiver_connection("21264.proxy.kiwisdr.com:8073")
+    assert ok_proxy is False
+    assert "proxy.kiwisdr.com refused connection" in msg_proxy
+
+
+def test_manual_kiwi_start_is_never_blocked_by_auto_select():
+    assert StationSettings().kiwi_auto_select is False
+
+    class TextBox:
+        def __init__(self, value=""):
+            self._value = value
+            self.style = ""
+
+        def text(self):
+            return self._value
+
+        def setText(self, v):
+            self._value = v
+
+        def setStyleSheet(self, s):
+            self.style = s
+
+    class Toggle:
+        def __init__(self, checked):
+            self._checked = checked
+
+        def isChecked(self):
+            return self._checked
+
+        def setChecked(self, v):
+            self._checked = v
+
+    class SourceCombo:
+        def currentData(self):
+            return "kiwi"
+
+        def findData(self, v):
+            return 2 if v == "kiwi" else -1
+
+        def setCurrentIndex(self, _i):
+            pass
+
+    started = []
+    settings = StationSettings(rx_source="kiwi", kiwi_host="", kiwi_auto_select=True)
+    panel = SimpleNamespace(
+        station=SimpleNamespace(settings=settings, codec=object()),
+        source=SourceCombo(),
+        kiwi_host=TextBox(""),
+        auto_kiwi=Toggle(True),
+        _kiwi_force_auto=True,
+        _recommended_receiver=None,
+        _rf_pair_thread=None,
+        _kiwi_thread=None,
+        _probe_receiver=None,
+        _receivers=[],
+        kiwi_recommendation=TextBox(),
+        status=TextBox(),
+        statusChanged=SimpleNamespace(emit=lambda _m: None),
+        logMessage=SimpleNamespace(emit=lambda _m: None),
+        listening=lambda: False,
+        preview=SimpleNamespace(clear=lambda: None),
+        raw_input_meter=SimpleNamespace(reset_level=lambda: None),
+        from_radio_meter=SimpleNamespace(reset_level=lambda: None),
+        engine=SimpleNamespace(start=lambda: started.append(True)),
+        _apply_panel_settings=lambda: setattr(settings, "kiwi_host", panel.kiwi_host.text()),
+        _set_listening=lambda _on: None,
+        set_probe_receiver=lambda r: setattr(panel, "_probe_receiver", r),
+        _refresh_kiwis=lambda **_kw: pytest.fail("should not trigger auto-selector when kiwi_host is set"),
+    )
+    chosen = KiwiReceiver(
+        "w7pua-2.ddns.net:8073", loc="Adair Village, OR", km=524.0, ext_api=2, users_max=8, free=5, offline="no"
+    )
+    ReceivePanel.select_kiwi_receiver(panel, chosen)
+    assert panel.kiwi_host.text() == "w7pua-2.ddns.net:8073"
+    assert not panel.auto_kiwi.isChecked()
+    assert not settings.kiwi_auto_select
+
+    # Even if auto_kiwi is checked while a host is already entered, start() runs directly.
+    panel.auto_kiwi.setChecked(True)
+    assert ReceivePanel.start(panel) is True
+    assert started == [True]

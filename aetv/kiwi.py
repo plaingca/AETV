@@ -84,6 +84,16 @@ def _is_kiwi_proxy_host(hostname: str) -> bool:
     )
 
 
+def is_kiwi_proxy_host(host_or_url: str) -> bool:
+    """Return True when ``host_or_url`` routes through KiwiSDR's shared proxy."""
+    text = str(host_or_url or "").strip()
+    if not text:
+        return False
+    candidate = text if "://" in text else f"//{text}"
+    parsed = urllib.parse.urlsplit(candidate)
+    return _is_kiwi_proxy_host(parsed.hostname or "")
+
+
 def _format_host_port(hostname: str, port: int) -> str:
     display_host = f"[{hostname}]" if ":" in hostname else hostname
     return f"{display_host}:{port}"
@@ -180,10 +190,16 @@ class KiwiReceiver:
     mode: str = ""
     offline: str = "?"
     scheme: str = "http"
+    antenna: str = ""
+    bands: str = ""
     predicted_snr_db: float | None = None
     predicted_uncertainty_db: float | None = None
     success_probability: float | None = None
     prediction_engine: str = ""
+
+    @property
+    def is_proxy(self) -> bool:
+        return is_kiwi_proxy_host(self.host)
 
     @property
     def usable(self) -> bool:
@@ -290,6 +306,8 @@ def parse_directory(blob: str) -> list[KiwiReceiver]:
                 mode=str(entry.get("mode", "")),
                 offline=str(entry.get("offline", "?")),
                 scheme=scheme,
+                antenna=str(entry.get("antenna", ""))[:80],
+                bands=str(entry.get("bands", ""))[:40],
             )
         return list(found.values())
 
@@ -432,7 +450,122 @@ def probe_receiver(host: str, timeout: float = 8.0) -> KiwiReceiver | None:
         mode=fields.get("mode", ""),
         offline=fields.get("offline", "?"),
         scheme=resolved_scheme,
+        antenna=fields.get("antenna", "")[:80],
+        bands=fields.get("bands", "")[:40],
     )
+
+
+def load_all_receivers(lat: float, lon: float) -> list[KiwiReceiver]:
+    """Fetch and parse all directory receivers with great-circle distances."""
+    blob = fetch_public_list()
+    receivers = parse_directory(blob)
+    for item in receivers:
+        item.km = great_circle_km(lat, lon, item.lat, item.lon)
+    receivers.sort(
+        key=lambda item: (
+            not item.usable,
+            item.is_proxy,
+            item.km if item.km is not None else 1e9,
+        )
+    )
+    return receivers
+
+
+async def _test_receiver_async(
+    host: str,
+    password: str,
+    timeout: float,
+) -> tuple[bool, str]:
+    import websockets
+
+    receiver = await asyncio.to_thread(probe_receiver, host, timeout)
+    if receiver is not None and receiver.ext_api == 0 and not password:
+        return False, "Browser-only receiver (ext_api=0)"
+    if receiver is not None and receiver.offline != "no":
+        return False, "Receiver reports offline"
+
+    target_host = receiver.host if receiver is not None else normalize_kiwi_host(host)
+    scheme, connection_host = parse_kiwi_endpoint(target_host)
+    ws_scheme = "wss" if scheme == "https" else "ws"
+    origin = f"{scheme}://{connection_host}"
+    token = int(time.time() + os.getpid()) & 0xFFFFFFFF
+    uri = f"{ws_scheme}://{connection_host}/kiwi/{token}/SND"
+    auth_type = "prot" if password else "kiwi"
+    auth_pw = urllib.parse.quote(password, safe="") if password else "#"
+
+    try:
+        async with websockets.connect(
+            uri,
+            origin=origin,
+            user_agent_header=BROWSER_UA,
+            open_timeout=timeout,
+            close_timeout=1.5,
+            max_size=2**20,
+            ping_interval=None,
+        ) as ws:
+            await ws.send(f"SET auth t={auth_type} p={auth_pw}")
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False, "Timed out waiting for sample_rate"
+                frame = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                raw = frame.encode("utf-8", "replace") if isinstance(frame, str) else bytes(frame)
+                if len(raw) < 3 or raw[:3] != b"MSG":
+                    continue
+                text = raw[4:].decode("utf-8", "replace") if len(raw) > 3 else ""
+                too_busy = re.search(r"(?:^|\s)too_busy=(\d+)", text)
+                if too_busy or "too busy" in text.lower():
+                    limit = too_busy.group(1) if too_busy else "all"
+                    return False, f"Slots full ({limit} in use)"
+                down = re.search(r"(?:^|\s)down=(\S+)", text)
+                if down and down.group(1) not in {"0", "no", "false"}:
+                    return False, "Receiver down for maintenance"
+                badp = re.search(r"(?:^|\s)badp=(\d+)", text)
+                if badp and badp.group(1) != "0":
+                    code = badp.group(1)
+                    if code == "1":
+                        return False, "Password required / channels busy"
+                    if code == "5":
+                        return False, "Only one connection per IP allowed"
+                    return False, f"Rejected connection (badp={code})"
+                redirect = re.search(r"(?:^|\s)redirect=(\S+)", text)
+                if redirect:
+                    target = urllib.parse.unquote(redirect.group(1))
+                    return True, f"Redirects to {normalize_kiwi_host(target)}"
+                sr = re.search(r"(?:^|\s)sample_rate=([0-9.]+)", text)
+                if sr:
+                    rate = float(sr.group(1))
+                    slots = (
+                        f" · {receiver.free}/{receiver.users_max} free"
+                        if receiver is not None and receiver.users_max > 0
+                        else ""
+                    )
+                    return True, f"Ready ({rate / 1000.0:.2f} kHz{slots})"
+    except ConnectionRefusedError:
+        if is_kiwi_proxy_host(target_host):
+            return (
+                False,
+                "proxy.kiwisdr.com refused connection (proxy may be rate-limiting your IP); "
+                "try a direct receiver",
+            )
+        return False, f"Connection refused by {connection_host}"
+    except Exception as error:
+        if isinstance(error, TimeoutError) or isinstance(error, asyncio.TimeoutError):
+            return False, f"Connection timed out ({connection_host})"
+        return False, str(error) or type(error).__name__
+
+
+def check_receiver_connection(
+    host: str,
+    password: str = "",
+    timeout: float = 5.0,
+) -> tuple[bool, str]:
+    """Run a single non-retrying WebSocket readiness test for ``host``."""
+    canonical = normalize_kiwi_host(host)
+    if not canonical:
+        return False, "Receiver address is empty"
+    return asyncio.run(_test_receiver_async(canonical, password or "", float(timeout)))
 
 
 def find_receivers(
@@ -858,6 +991,10 @@ class KiwiCapture:
         except ImportError as error:
             raise RuntimeError("websockets is required for KiwiSDR receive") from error
 
+        # Emit immediate connection progress so UI never appears stuck during probe.
+        self.status.message = f"Connecting to {self.host}…"
+        self._on_status(self.status)
+
         # Check explicit operator access policy via /status without triggering
         # unnecessary reconnect loops when an operator explicitly set ext_api=0.
         # Legacy firmware (< v1.837) omits ext_api and yields ext_api=None (usable).
@@ -890,6 +1027,14 @@ class KiwiCapture:
                     except _KiwiRedirect:
                         raise
                     except (KiwiExternalApiDisabled, KiwiPermanentError):
+                        raise
+                    except ConnectionRefusedError as error:
+                        if _is_kiwi_proxy_host(urllib.parse.urlsplit(f"//{connection_host}").hostname or ""):
+                            raise ConnectionRefusedError(
+                                "proxy.kiwisdr.com refused connection (proxy may be "
+                                "rate-limiting your IP or offline); pick a direct "
+                                "non-proxy receiver on the map"
+                            ) from error
                         raise
                     except Exception as error:
                         if self.status.connected:
