@@ -164,3 +164,24 @@ def test_clip_fit_resize_adds_letterbox_bars():
     assert np.all(output[0] == 0)
     assert np.all(output[1] == 200)
     assert np.all(output[2:] == 0)
+
+
+def test_camera_buffer_latest_frame_is_nonblocking_and_tracks_sequence():
+    buffer = CameraFrameBuffer(history_frames=8)
+    assert buffer.latest_frame(0) is None
+
+    f1 = np.full((2, 3, 3), 1, dtype=np.uint8)
+    f2 = np.full((2, 3, 3), 2, dtype=np.uint8)
+    with buffer._condition:
+        buffer._sequence = 1
+        buffer._history.append((1, f1))
+    seq, frame = buffer.latest_frame(0)
+    assert seq == 1 and frame is f1
+    assert buffer.latest_frame(1) is None
+
+    with buffer._condition:
+        buffer._sequence = 2
+        buffer._history.append((2, f2))
+    seq, frame = buffer.latest_frame(1)
+    assert seq == 2 and frame is f2
+    assert buffer.latest_frame(2) is None

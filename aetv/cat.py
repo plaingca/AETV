@@ -130,7 +130,12 @@ def list_hamlib_models() -> list[HamlibModel]:
         return []
     try:
         proc = subprocess.run(
-            [executable, "-l"], capture_output=True, text=True, timeout=8, check=False
+            [executable, "-l"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError:
         return []

@@ -139,6 +139,7 @@ class MainWindow(QMainWindow):
         self._resume_rx_after_codec_reload = False
         self._restart_rx_after_settings_stop = False
         self._emulation_active = False
+        self._kiwi_map = None
         self._path_planner = None
         self._ft8_calibration = None
         self._model_inventory_thread: ModelInventoryThread | None = None
@@ -216,7 +217,9 @@ class MainWindow(QMainWindow):
         self.rx.stopFinished.connect(self._on_rx_stopped_for_codec_reload)
         self.rx.stopFinished.connect(self._on_rx_stopped_for_settings_restart)
         self.rx.logMessage.connect(self._log)
+        self.rx.mapPickerRequested.connect(self.open_kiwi_map)
         self.rx.pathPlannerRequested.connect(self.open_path_planner)
+        self.rx.dialFrequencyChanged.connect(self._on_rx_dial_frequency_changed)
         self.tx.logMessage.connect(self._log)
         self.tx.pttChanged.connect(self.ptt_lamp.set_keyed)
         self.tx.pttChanged.connect(self.rx.on_local_ptt_changed)
@@ -279,6 +282,9 @@ class MainWindow(QMainWindow):
         receive_menu.addAction(start)
         receive_menu.addAction(stop)
         receive_menu.addSeparator()
+        map_picker = QAction("Pick Kiwi on map…", self)
+        map_picker.triggered.connect(self.open_kiwi_map)
+        receive_menu.addAction(map_picker)
         planner = QAction("Kiwi path planner…", self)
         planner.triggered.connect(self.open_path_planner)
         receive_menu.addAction(planner)
@@ -486,6 +492,11 @@ class MainWindow(QMainWindow):
         for name, value in values.items():
             setattr(self.settings, name, value)
         self.settings.rx_source = candidate.rx_source
+        if self.settings.rx_source == "kiwi" and values.get("freq_mhz") is not None:
+            dial_mhz = float(values["freq_mhz"])
+            self.settings.kiwi_dial_mhz = dial_mhz
+            if hasattr(self.rx, "set_kiwi_dial"):
+                self.rx.set_kiwi_dial(dial_mhz)
         save_settings(self.settings)
         self.radio.sync(self.settings)
         frequency = values.get("sdr_frequency_mhz", self.settings.freq_mhz)
@@ -494,6 +505,13 @@ class MainWindow(QMainWindow):
         if self.rx.listening():
             self._restart_rx_after_settings_stop = True
             self.rx.stop()
+
+    def _on_rx_dial_frequency_changed(self, frequency: float) -> None:
+        dial = float(frequency)
+        self.settings.kiwi_dial_mhz = dial
+        self.settings.freq_mhz = dial
+        if hasattr(self, "radio") and hasattr(self.radio, "set_hf_frequency"):
+            self.radio.set_hf_frequency(dial)
 
     def open_settings(self) -> None:
         if self.tx.transmitting():
@@ -583,6 +601,18 @@ class MainWindow(QMainWindow):
             self.rx.stop()
         else:
             self._load_codec()
+
+    def open_kiwi_map(self) -> None:
+        from aetv.gui.kiwi_map import KiwiMapDialog
+
+        if self._kiwi_map is None:
+            self._kiwi_map = KiwiMapDialog(self.station, self.rx, self)
+            self._kiwi_map.finished.connect(
+                lambda _result: setattr(self, "_kiwi_map", None)
+            )
+        self._kiwi_map.show()
+        self._kiwi_map.raise_()
+        self._kiwi_map.activateWindow()
 
     def open_path_planner(self) -> None:
         from aetv.gui.path_planner import PathPlannerDialog

@@ -193,8 +193,9 @@ def cmd_kiwi_list(args) -> int:
     print(f"{'km':>6}  {'api':>3} {'free':>4} {'host':<38} loc")
     for item in receivers:
         flag = "  <-- usable" if item.usable else ""
+        api_text = "leg" if item.ext_api is None else f"{item.ext_api:3d}"
         print(
-            f"{item.km or 0:6.0f}  {item.ext_api:3d} {item.free:4d} "
+            f"{item.km or 0:6.0f}  {api_text} {item.free:4d} "
             f"{item.host:<38} {item.loc}{flag}"
         )
     return 0

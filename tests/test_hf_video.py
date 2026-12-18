@@ -338,3 +338,193 @@ def test_hf_sc22_aetv_codec_local_onnx_bundle():
     assert z.shape == (2816,) and np.isfinite(z).all()
     rec = codec.decode_gop(z, np.ones_like(z))
     assert rec.shape == (4, 216, 384, 3) and rec.dtype == np.uint8
+
+
+def test_preamble_acquisition_resists_strong_cw_birdie_and_wide_cfo():
+    prof = hf_video.get_profile("HF-SC22")
+    rng = np.random.default_rng(20261219)
+    gops = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(3)]
+    tx = hf_video.modulate_hf_gops(gops, prof, callsign="VA7CW")
+    sig_rms = float(np.sqrt(np.mean(tx ** 2)))
+
+    # 1.0 s lead-in containing a strong in-band CW birdie (0 dB relative to signal!)
+    t_lead = np.arange(prof.fs, dtype=np.float64) / prof.fs
+    birdie = (np.sqrt(2.0) * sig_rms * np.sin(2.0 * np.pi * 1234.0 * t_lead)).astype(np.float32)
+    tx_with_birdie = np.concatenate([birdie, tx])
+
+    mpp7 = hf_channel_sim.HFChannelEvalProfile(
+        key="mpp7", label="MPP 7dB", snr_db=7.0, doppler_hz=0.5, delay_ms=1.5, ssb_rx_filter=True
+    )
+    for cfo in (-180.0, 180.0):
+        rx = hf_channel_sim.apply_hf_channel(tx_with_birdie, mpp7, seed=41, cfo_hz=cfo)
+        acq = hf_video.acquire_hf(rx, prof)
+        assert acq.header_score >= 0.25, f"Low header_score {acq.header_score:.3f} at CFO {cfo}"
+        assert abs(acq.freq_offset - cfo) <= 3.0, f"CFO {cfo}: recovered {acq.freq_offset:.2f}"
+        res = hf_video.demodulate_hf_gops(rx, prof, acquisition=acq)
+        assert len(res.gops_latents) == 3
+
+
+def test_blind_mid_broadcast_join_at_arbitrary_gop_phase_7db():
+    prof = hf_video.get_profile("HF-SC22")
+    rng = np.random.default_rng(20261220)
+    gops = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(10)]
+    tx = hf_video.modulate_hf_gops(gops, prof, callsign="VA7OTA", leadin_s=0.1, leadout_s=0.2)
+
+    mpp75 = hf_channel_sim.HFChannelEvalProfile(
+        key="mpp75", label="MPP 7.5dB", snr_db=7.5, doppler_hz=0.5, delay_ms=1.5, ssb_rx_filter=True
+    )
+    rx_full = hf_channel_sim.apply_hf_channel(tx, mpp75, seed=88, cfo_hz=65.0)
+
+    # Drop preamble, header, GOP 0, and 5 frames of GOP 1 (joining mid-broadcast!)
+    cut = int(round(0.1 * prof.fs)) + prof.preamble_samples + prof.header_samples + prof.gop_samples + 5 * prof.frame_samples
+    rx_late = rx_full[cut:]
+
+    events = []
+    srx = hf_video.HFVideoReceiver(prof, on_debug=events.append)
+    decoded = []
+    step = prof.fs // 10  # 100 ms live chunks
+    for pos in range(0, len(rx_late), step):
+        decoded.extend(srx.feed(rx_late[pos : pos + step]))
+    decoded.extend(srx.flush())
+
+    assert any(ev.get("blind") for ev in events if ev.get("event") == "gop_accepted"), (
+        f"Expected blind mid-broadcast acquisition; events={[e.get('event') for e in events]}"
+    )
+    assert len(decoded) >= 2, f"Expected >=2 decoded GOPs after blind join, got {len(decoded)}"
+    assert any(r.callsign == "VA7OTA" for r in decoded)
+    assert float(np.mean([r.snr_db for r in decoded])) > 5.0
+
+
+def test_continuous_timing_drift_tracking_and_qsb_fade_coasting():
+    prof = hf_video.get_profile("HF-SC22")
+    rng = np.random.default_rng(20261221)
+
+    # 1. +80 ppm sample-clock error across 12 GOPs (~9.2 samples drift)
+    gops_drift = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(12)]
+    tx_drift = hf_video.modulate_hf_gops(gops_drift, prof, callsign="VA7DRF", leadin_s=0.1, leadout_s=0.2)
+    # Resample by +80 ppm (signal arrives slightly longer / slower clock -> positive drift)
+    src_idx = np.arange(len(tx_drift), dtype=np.float64)
+    dst_len = int(round(len(tx_drift) * (1.0 + 80e-6)))
+    dst_idx = np.linspace(0.0, len(tx_drift) - 1.0, dst_len)
+    rx_drift = np.interp(dst_idx, src_idx, tx_drift).astype(np.float32)
+
+    srx_drift = hf_video.HFVideoReceiver(prof)
+    out_drift = []
+    for pos in range(0, len(rx_drift), 1600):
+        out_drift.extend(srx_drift.feed(rx_drift[pos : pos + 1600]))
+    out_drift.extend(srx_drift.flush())
+    assert len(out_drift) == 12, f"Expected 12 GOPs tracked under +80 ppm drift, got {len(out_drift)}"
+    assert out_drift[0].fresh_acquisition is True
+    assert all(not r.fresh_acquisition for r in out_drift[1:])
+
+    # 2. 1-GOP deep QSB fade (1.2 s noise/drop) inside an 8-GOP broadcast -> coasts without unlocking
+    gops_qsb = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(8)]
+    tx_qsb = hf_video.modulate_hf_gops(gops_qsb, prof, callsign="VA7QSB", leadin_s=0.1, leadout_s=0.2)
+    f0 = int(round(0.1 * prof.fs)) + prof.preamble_samples + prof.header_samples + 3 * prof.gop_samples
+    f1 = f0 + prof.gop_samples
+    tx_qsb_faded = tx_qsb.copy()
+    tx_qsb_faded[f0:f1] = rng.normal(0.0, 0.01, size=f1 - f0).astype(np.float32)
+
+    srx_qsb = hf_video.HFVideoReceiver(prof)
+    out_qsb = []
+    for pos in range(0, len(tx_qsb_faded), 1600):
+        out_qsb.extend(srx_qsb.feed(tx_qsb_faded[pos : pos + 1600]))
+    out_qsb.extend(srx_qsb.flush())
+    assert len(out_qsb) == 7, f"Expected 7 decoded GOPs (coasting over 1 faded GOP), got {len(out_qsb)}"
+    assert out_qsb[0].fresh_acquisition is True
+    assert all(not r.fresh_acquisition for r in out_qsb[1:]), "Should not have dropped lock on a 1-GOP QSB fade"
+
+
+def test_receiver_rejects_hf_false_locks():
+    prof = hf_video.get_profile("HF-SC22")
+    fs = prof.fs
+    rng = np.random.default_rng(20261222)
+    n_sig = 12 * fs
+    t = np.arange(n_sig, dtype=np.float64) / fs
+    bp_ssb = signal.firwin(129, [300.0, 2700.0], fs=fs, pass_zero=False)
+
+    # (a) 50 Hz OTH radar chirp + SSB noise
+    radar = np.zeros(n_sig, dtype=np.float64)
+    chirp = signal.chirp(np.arange(160) / fs, f0=400.0, t1=160 / fs, f1=2600.0)
+    for i in range(0, n_sig - 160, 160):
+        radar[i : i + 160] = chirp
+    radar += 0.3 * signal.lfilter(bp_ssb, [1.0], rng.normal(0.0, 1.0, n_sig))
+
+    # (b) 50 Hz SMPS harmonic comb + SSB noise
+    buzz = np.zeros(n_sig, dtype=np.float64)
+    for h in range(6, 52):
+        buzz += np.cos(2.0 * np.pi * (h * 50.0) * t + rng.uniform(0.0, 2.0 * np.pi))
+    buzz = signal.lfilter(bp_ssb, [1.0], buzz) + 0.3 * signal.lfilter(bp_ssb, [1.0], rng.normal(0.0, 1.0, n_sig))
+
+    # (c) Multi-tone FT8-like QRM + SSB noise
+    ft8 = 0.3 * signal.lfilter(bp_ssb, [1.0], rng.normal(0.0, 1.0, n_sig))
+    hop = int(0.16 * fs)
+    for i in range(0, n_sig - hop, hop):
+        tt = np.arange(hop) / fs
+        for base in (700.0, 1200.0, 1750.0, 2100.0):
+            f = base + rng.integers(0, 8) * 6.25
+            ft8[i : i + hop] += 0.35 * np.sin(2.0 * np.pi * f * tt + rng.uniform(0.0, 2.0 * np.pi))
+
+    # (d) Wrong-mode HF-SC24 broadcast fed into HF-SC22 receiver
+    prof24 = hf_video.get_profile("HF-SC24")
+    gops = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(10)]
+    tx24 = hf_video.modulate_hf_gops(gops, prof24, callsign="VA7SC24")
+
+    for name, sig in [
+        ("oth_50hz_chirp", radar),
+        ("smps_50hz_comb", buzz),
+        ("ft8_multitone", ft8),
+        ("wrong_mode_sc24", tx24),
+    ]:
+        events = []
+        rx = hf_video.HFVideoReceiver(prof, on_debug=events.append)
+        out = []
+        step = fs // 5
+        for pos in range(0, len(sig), step):
+            out.extend(rx.feed(sig[pos : pos + step]))
+        locks = [e for e in events if e.get("event") == "gop_accepted"]
+        assert len(locks) == 0, f"False lock on {name}: {locks}"
+        assert len(out) == 0, f"Decoded {len(out)} false GOPs on {name}"
+
+
+def test_blind_acquire_robust_across_real_hf_degradations():
+    prof = hf_video.get_profile("HF-SC22")
+    fs = prof.fs
+    rng = np.random.default_rng(20261223)
+    gops = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(16)]
+    tx_base = hf_video.modulate_hf_gops(gops, prof, callsign="VA7BLD", leadin_s=0.1, leadout_s=0.2)
+    p0 = int(round(0.1 * fs)) + prof.preamble_samples + prof.header_samples
+
+    cases = [
+        ("mpp7_delay3ms", dict(snr_db=7.0, doppler=0.5, delay_ms=3.0, cfo_hz=65.0)),
+        ("mpp8_cw_0db", dict(snr_db=8.0, doppler=0.5, delay_ms=1.5, cfo_hz=50.0, cw_db=0.0)),
+        ("mpp7_oob_qrm", dict(snr_db=7.0, doppler=0.5, delay_ms=1.5, cfo_hz=50.0, oob_qrm=True)),
+        ("mpp7_drift0.3hzs", dict(snr_db=7.0, doppler=0.5, delay_ms=1.5, cfo_hz=50.0, drift_hz_s=0.3)),
+        ("mpp20_strong", dict(snr_db=20.0, doppler=0.5, delay_ms=1.5, cfo_hz=55.0)),
+    ]
+
+    for idx, (name, kw) in enumerate(cases):
+        cfg = hf_channel_sim.HFChannelEvalProfile("t", "t", kw["snr_db"], kw["doppler"], kw["delay_ms"], True)
+        rx = hf_channel_sim.apply_hf_channel(tx_base, cfg, seed=300 + idx, cfo_hz=kw["cfo_hz"]).astype(np.float64)
+        t = np.arange(len(rx), dtype=np.float64) / fs
+        drift_hz_s = kw.get("drift_hz_s", 0.0)
+        if drift_hz_s != 0.0:
+            z = signal.hilbert(rx)
+            rx = np.real(z * np.exp(1j * np.pi * drift_hz_s * (t ** 2)))
+        if kw.get("oob_qrm", False):
+            sig_rms = float(np.sqrt(np.mean(rx ** 2)))
+            rx = rx + 1.2 * sig_rms * np.sin(2.0 * np.pi * 120.0 * t) + 1.5 * sig_rms * np.sin(2.0 * np.pi * 3100.0 * t)
+        if "cw_db" in kw:
+            sig_rms = float(np.sqrt(np.mean(rx ** 2)))
+            rx = rx + np.sqrt(2.0) * sig_rms * (10.0 ** (kw["cw_db"] / 20.0)) * np.sin(2.0 * np.pi * 1347.0 * t)
+
+        f_cut = (idx * 3 + 5) % prof.frames_per_gop
+        cut = p0 + prof.gop_samples + f_cut * prof.frame_samples + ((idx + 1) * 43) % prof.nsym
+        seg = rx[cut : cut + 14 * fs]
+        res = hf_video.blind_acquire_hf(seg, prof)
+        assert res.beacon.callsign == "VA7BLD", f"{name}: wrong callsign {res.beacon.callsign}"
+        t_end = (cut + res.payload_start) / float(fs) + 0.5 * prof.gop_duration_s
+        expected_cfo = kw["cfo_hz"] + drift_hz_s * t_end
+        assert abs(res.freq_offset - expected_cfo) <= 4.0, (
+            f"{name}: CFO {res.freq_offset:.2f} vs expected {expected_cfo:.2f}"
+        )

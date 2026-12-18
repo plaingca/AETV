@@ -291,6 +291,13 @@ class CameraFrameBuffer:
                 cursor, frame = available
             yield frame
 
+    def latest_frame(self, after_sequence: int = 0) -> tuple[int, np.ndarray] | None:
+        """Return the newest buffered ``(sequence, frame)`` if newer than ``after_sequence``."""
+        with self._condition:
+            if self._history and self._history[-1][0] > after_sequence:
+                return self._history[-1]
+            return None
+
     def close(self) -> None:
         with self._lifecycle_lock:
             if self._stop_locked():
@@ -595,7 +602,13 @@ def read_video_audio(
         "-i", str(path), "-vn", "-ac", str(channels),
         "-ar", str(rate), "-t", f"{duration_s:.6f}", "-f", "f32le", "pipe:1",
     ]
-    proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    proc = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=600,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
     # A video without an audio stream is a valid silent program source.
     audio = (np.frombuffer(proc.stdout, dtype="<f4").copy()
                  if not proc.returncode else np.empty(0, np.float32))

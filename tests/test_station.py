@@ -1139,3 +1139,24 @@ def test_prepared_clip_transmit_bypasses_neural_encoder(monkeypatch):
 
     assert engine.transmit(prepared)
     assert [item.tolist() for item in received] == [[0.7], [0.7]]
+
+
+def test_live_webcam_gops_emits_gop_preview():
+    mode = SimpleNamespace(name="HF-SC22", gop_frames=4)
+    codec = SimpleNamespace(mode=mode, device="cpu", encode_gop=lambda _gop: np.zeros(1))
+    settings = StationSettings(mode="HF-SC22", debug_capture=False)
+    station = Station(settings)
+    frames = [np.full((2, 3, 3), i, dtype=np.uint8) for i in range(4)]
+    previews = []
+    engine = TxEngine(
+        station,
+        on_preview=previews.append,
+        camera_frames=lambda *_args, **_kwargs: iter(frames),
+    )
+
+    latents = list(engine._live_webcam_gops(codec, 1))
+
+    assert len(latents) == 1
+    assert len(previews) == 1
+    assert previews[0].shape == (4, 2, 3, 3)
+    assert [int(previews[0][i, 0, 0, 0]) for i in range(4)] == [0, 1, 2, 3]

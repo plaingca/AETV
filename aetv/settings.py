@@ -92,7 +92,7 @@ class StationSettings:
     kiwi_lat: float = 49.26
     kiwi_lon: float = -123.11
     kiwi_max_km: float = 2500.0
-    kiwi_auto_select: bool = True
+    kiwi_auto_select: bool = False
     prop_candidate_frequencies_mhz: str = "3.588, 7.088, 14.088, 18.098, 21.088, 24.928, 28.088"
     ft8_probe_frequencies_mhz: str = "3.573, 7.074, 10.136, 14.074, 18.100, 21.074, 24.915, 28.074"
     prop_antenna_pattern: str = "unknown"  # unknown | dipole | directional

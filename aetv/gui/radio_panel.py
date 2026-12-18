@@ -184,6 +184,13 @@ class RadioPanel(QWidget):
         self.rx_label.setText("Pluto RX gain" if pluto else "RTL RX gain")
         self._visibility()
 
+    def set_hf_frequency(self, frequency_mhz: float | None) -> None:
+        self._frequencies["hf"] = float(frequency_mhz or 0.0)
+        if self._frequency_kind == "hf":
+            self.frequency.blockSignals(True)
+            self.frequency.setValue(self._frequencies["hf"])
+            self.frequency.blockSignals(False)
+
     def _visibility(self):
         direct_rx = self._rx_source in {"pluto", "rtlsdr", "hackrf", "quadrf"}
         direct_tx = self.backend.currentData() in {"pluto", "hackrf", "quadrf"}
