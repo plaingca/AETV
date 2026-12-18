@@ -1141,7 +1141,7 @@ def test_prepared_clip_transmit_bypasses_neural_encoder(monkeypatch):
     assert [item.tolist() for item in received] == [[0.7], [0.7]]
 
 
-def test_live_webcam_gops_emits_preview_per_frame():
+def test_live_webcam_gops_emits_gop_preview():
     mode = SimpleNamespace(name="HF-SC22", gop_frames=4)
     codec = SimpleNamespace(mode=mode, device="cpu", encode_gop=lambda _gop: np.zeros(1))
     settings = StationSettings(mode="HF-SC22", debug_capture=False)
@@ -1157,5 +1157,6 @@ def test_live_webcam_gops_emits_preview_per_frame():
     latents = list(engine._live_webcam_gops(codec, 1))
 
     assert len(latents) == 1
-    assert len(previews) == 4
-    assert [int(f[0, 0, 0]) for f in previews] == [0, 1, 2, 3]
+    assert len(previews) == 1
+    assert previews[0].shape == (4, 2, 3, 3)
+    assert [int(previews[0][i, 0, 0, 0]) for i in range(4)] == [0, 1, 2, 3]

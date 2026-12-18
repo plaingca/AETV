@@ -291,6 +291,13 @@ class CameraFrameBuffer:
                 cursor, frame = available
             yield frame
 
+    def latest_frame(self, after_sequence: int = 0) -> tuple[int, np.ndarray] | None:
+        """Return the newest buffered ``(sequence, frame)`` if newer than ``after_sequence``."""
+        with self._condition:
+            if self._history and self._history[-1][0] > after_sequence:
+                return self._history[-1]
+            return None
+
     def close(self) -> None:
         with self._lifecycle_lock:
             if self._stop_locked():

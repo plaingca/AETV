@@ -1466,9 +1466,9 @@ class TxEngine:
                             return
                         raise RuntimeError("Webcam stopped supplying frames")
                     frames.append(frame)
-                    self._on_preview(frame)
                 gop = np.stack(frames, axis=0)
                 self.last_frames = gop
+                self._on_preview(gop)
                 phase = (
                     TxPhase.SENDING
                     if self.state.phase in {TxPhase.KEYING, TxPhase.SENDING}
@@ -1550,7 +1550,6 @@ class TxEngine:
                     # keying into a one-second capture delay. The background
                     # producer fills a normally clocked GOP for the next block.
                     frame = next(source_frames)
-                    self._on_preview(frame)
                     frames = [frame] * mode.gop_frames
                     screen_bootstrap = False
                 else:
@@ -1564,9 +1563,9 @@ class TxEngine:
                                 return
                             raise RuntimeError(f"{source_label} stopped supplying frames")
                         frames.append(frame)
-                        self._on_preview(frame)
                 gop = np.stack(frames, axis=0)
                 self.last_frames = gop
+                self._on_preview(gop)
                 if self.station.settings.mode != "Q250":
                     self._set(
                         TxPhase.SENDING
@@ -1605,11 +1604,10 @@ class TxEngine:
             for _ in range(mode.gop_frames):
                 if self._cancel.is_set():
                     return
-                frame = next(frames)
-                gop_frames.append(frame)
-                self._on_preview(frame)
+                gop_frames.append(next(frames))
             gop = np.stack(gop_frames, axis=0)
             self.last_frames = gop
+            self._on_preview(gop)
             if self.station.settings.mode != "Q250":
                 self._set(
                     TxPhase.CAPTURING,

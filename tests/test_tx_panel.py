@@ -59,6 +59,53 @@ def test_webcam_radio_transmit_keeps_source_preview_updating():
     assert panel.preview.fps_values == [AETV_MODES["HF-SC22"].fps]
 
 
+def test_poll_tx_camera_preview_tracks_newest_frame_and_respects_source():
+    f1 = np.full((2, 3, 3), 10, dtype=np.uint8)
+    f2 = np.full((2, 3, 3), 20, dtype=np.uint8)
+    latest_values = [(1, f1), None, (2, f2)]
+    calls = []
+
+    def fake_latest(after_seq):
+        calls.append(after_seq)
+        return latest_values.pop(0)
+
+    is_cam = [True]
+    panel = SimpleNamespace(
+        _webcam_tx_active=True,
+        _tx_preview_seq=0,
+        cam_radio=SimpleNamespace(isChecked=lambda: is_cam[0]),
+        _camera_frames=SimpleNamespace(latest_frame=fake_latest),
+        preview=_Preview(),
+    )
+
+    TransmitPanel._poll_tx_camera_preview(panel)
+    TransmitPanel._poll_tx_camera_preview(panel)
+    TransmitPanel._poll_tx_camera_preview(panel)
+    assert calls == [0, 1, 1]
+    assert panel.preview.shown == [f1, f2]
+    assert panel._tx_preview_seq == 2
+
+    is_cam[0] = False
+    TransmitPanel._poll_tx_camera_preview(panel)
+    assert calls == [0, 1, 1]
+
+
+def test_show_preview_skips_stale_gop_while_tx_camera_timer_runs():
+    frames = np.zeros((4, 2, 3, 3), dtype=np.uint8)
+    is_cam = [True]
+    panel = _panel(emulating=False, mode="HF-SC22")
+    panel.cam_radio = SimpleNamespace(isChecked=lambda: is_cam[0])
+    panel._tx_preview_timer = SimpleNamespace(isActive=lambda: True)
+
+    TransmitPanel._show_preview(panel, frames)
+    assert panel.preview.shown == []
+
+    is_cam[0] = False
+    TransmitPanel._show_preview(panel, frames)
+    assert panel.preview.shown == [frames]
+    assert panel.preview.fps_values == [AETV_MODES["HF-SC22"].fps]
+
+
 def test_mode_selection_requests_reload_before_transmit():
     requested = []
     button = SimpleNamespace(setEnabled=lambda enabled: setattr(button, "enabled", enabled))

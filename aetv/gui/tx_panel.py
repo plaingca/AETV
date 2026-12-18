@@ -6,7 +6,7 @@ import math
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -145,6 +145,10 @@ class TransmitPanel(QWidget):
         self._preview_restart_pending = False
         self._webcam_tx_active = False
         self._camera_preview_queued = threading.Event()
+        self._tx_preview_seq = 0
+        self._tx_preview_timer = QTimer(self)
+        self._tx_preview_timer.setInterval(50)
+        self._tx_preview_timer.timeout.connect(self._poll_tx_camera_preview)
         self._camera_load_active = False
         self._output_load_active = False
         self._prepared_clips: dict[int, PreparedClip] = {}
@@ -247,6 +251,8 @@ class TransmitPanel(QWidget):
                 self.status.setText("Live preview did not stop; transmit was not started")
                 return
             self._camera_preview_queued.clear()
+            self._tx_preview_seq = 0
+            self._tx_preview_timer.start()
         continuous = self._continuous_available() and self.until_cancel.isChecked()
         self._begin_transmit(lambda: self.engine.transmit(source, continuous=continuous),
                              "preparing transmit…")
@@ -310,6 +316,7 @@ class TransmitPanel(QWidget):
             self._workerFinished.emit()
 
     def _on_worker_finished(self) -> None:
+        self._tx_preview_timer.stop()
         self._webcam_tx_active = False
         if self.cam_radio.isChecked() or self.screen_radio.isChecked():
             self._start_preview()
@@ -666,6 +673,7 @@ class TransmitPanel(QWidget):
 
     def stop_preview(self) -> None:
         """Release the preview camera before the application closes."""
+        self._tx_preview_timer.stop()
         self._stop_preview_blocking(timeout=2.0)
         self._camera_frames.close()
 
@@ -1108,9 +1116,22 @@ class TransmitPanel(QWidget):
         self.status.setText(message)
         self.logMessage.emit(message)
 
+    def _poll_tx_camera_preview(self) -> None:
+        if not self._webcam_tx_active or not self.cam_radio.isChecked():
+            return
+        latest = self._camera_frames.latest_frame(self._tx_preview_seq)
+        if latest is not None:
+            self._tx_preview_seq, frame = latest
+            self.preview.set_rgb(frame)
+
     def _show_preview(self, frames) -> None:
-        # Show captured live frames directly as TX acquires them (and keep
-        # 4-D GOP previews paced at the active mode's frame rate).
+        # While TX is active on the webcam, _tx_preview_timer paints directly
+        # from CameraFrameBuffer.latest_frame() so soundcard blocking cannot
+        # stall or delay the preview. Screen/file/clip sources still use this
+        # path with active mode FPS pacing.
+        timer = getattr(self, "_tx_preview_timer", None)
+        if timer is not None and timer.isActive() and self.cam_radio.isChecked():
+            return
         if getattr(frames, "ndim", 0) == 4:
             mode_name = (
                 self._selected_mode_name()
