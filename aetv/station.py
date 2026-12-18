@@ -385,7 +385,12 @@ class Station:
                 self._q250_audio_codecs.clear()
                 self._q250_audio_key = key
             if encode not in self._q250_audio_codecs:
-                self._q250_audio_codecs[encode] = Q250AudioCodec(manifest, device, encode=encode)
+                # Concurrent DirectML audio and H3 video submissions can
+                # crash the Windows display driver during full duplex.
+                self._q250_audio_codecs[encode] = Q250AudioCodec(
+                    manifest, device, encode=encode,
+                    inference_lock=self.codec_lock if device == "dml" else None,
+                )
             return self._q250_audio_codecs[encode]
 
     def cat_config(self) -> CatConfig:

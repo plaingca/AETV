@@ -85,6 +85,13 @@ def main():
                 model, samples, args.output / f"{name}.onnx",
                 input_names=list(inputs), output_names=["output"], opset_version=18, dynamo=False,
             )
+            if name == "vae-decode":
+                from aetv.q250_directml import audio_decoder_for_directml
+
+                path = args.output / f"{name}.onnx"
+                graph = audio_decoder_for_directml(path)
+                if isinstance(graph, bytes):
+                    path.write_bytes(graph)
             import numpy as np
 
             np.savez(args.output / f"{name}.check.npz", output=expected.detach().cpu().numpy(),
