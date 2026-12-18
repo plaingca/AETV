@@ -177,6 +177,7 @@ def list_audio_devices(kind: str) -> list[DeviceInfo]:
             text=True,
             timeout=12,
             env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return []

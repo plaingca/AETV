@@ -245,6 +245,7 @@ class _RfPairThread(QThread):
 class ReceivePanel(QWidget):
     mapPickerRequested = Signal()
     pathPlannerRequested = Signal()
+    dialFrequencyChanged = Signal(float)
     statusChanged = Signal(str)
     listeningChanged = Signal(bool)
     logMessage = Signal(str)
@@ -325,7 +326,9 @@ class ReceivePanel(QWidget):
         self.source.setCurrentIndex(max(0, self.source.findData(settings.rx_source)))
         self._fill_inputs()
         self.kiwi_host.setText(settings.kiwi_host)
+        self.kiwi_dial.blockSignals(True)
         self.kiwi_dial.setValue(settings.kiwi_dial_mhz)
+        self.kiwi_dial.blockSignals(False)
         self.auto_kiwi.setChecked(settings.kiwi_auto_select)
         self._sync_source_visibility()
         if (
@@ -486,7 +489,8 @@ class ReceivePanel(QWidget):
         self.kiwi_dial.setRange(0.1, 30.0)
         self.kiwi_dial.setSingleStep(0.001)
         self.kiwi_dial.setSuffix(" MHz")
-        self.kiwi_dial.editingFinished.connect(self._on_kiwi_dial_changed)
+        self.kiwi_dial.setKeyboardTracking(False)
+        self.kiwi_dial.valueChanged.connect(self._on_kiwi_dial_changed)
         self.refresh_audio = QPushButton("Refresh")
         self.refresh_audio.clicked.connect(self._fill_inputs)
         self.find_button = QPushButton("Find Kiwis")
@@ -660,6 +664,7 @@ class ReceivePanel(QWidget):
             settings.kiwi_host = normalize_kiwi_host(self.kiwi_host.text())
             self.kiwi_host.setText(settings.kiwi_host)
             settings.freq_mhz = settings.kiwi_dial_mhz
+            self._emit_dial_frequency(settings.kiwi_dial_mhz)
         settings.kiwi_auto_select = self.auto_kiwi.isChecked()
 
     def _apply_audio_levels(self, levels: dict) -> None:
@@ -679,12 +684,25 @@ class ReceivePanel(QWidget):
         if enabled and self.source.currentData() == "kiwi" and not self.listening():
             self._refresh_kiwis(force_auto=True)
 
+    def _emit_dial_frequency(self, frequency: float) -> None:
+        sig = getattr(self, "dialFrequencyChanged", None)
+        if sig is not None:
+            sig.emit(float(frequency))
+
+    def set_kiwi_dial(self, frequency_mhz: float) -> None:
+        value = float(frequency_mhz)
+        self.station.settings.kiwi_dial_mhz = value
+        self.kiwi_dial.blockSignals(True)
+        self.kiwi_dial.setValue(value)
+        self.kiwi_dial.blockSignals(False)
+
     def _on_kiwi_dial_changed(self) -> None:
         frequency = float(self.kiwi_dial.value())
         self.station.settings.kiwi_dial_mhz = frequency
         # This field is explicitly the AETV TX dial. Keep CAT/Flex and the
         # remote IQ receiver together when the operator edits it manually.
         self.station.settings.freq_mhz = frequency
+        self._emit_dial_frequency(frequency)
         self._recommended_receiver = None
         if self.auto_kiwi.isChecked() and self.source.currentData() == "kiwi":
             self._refresh_kiwis(force_auto=True)
@@ -760,10 +778,13 @@ class ReceivePanel(QWidget):
             receiver.prediction_engine = estimate.engine
             receiver.km = estimate.distance_km
             selected_receivers.append(receiver)
+        self.kiwi_dial.blockSignals(True)
         self.kiwi_dial.setValue(best_frequency)
+        self.kiwi_dial.blockSignals(False)
         self.station.settings.kiwi_dial_mhz = best_frequency
         # Keep transmitter CAT/Flex tuning and the remote receiver on one dial.
         self.station.settings.freq_mhz = best_frequency
+        self._emit_dial_frequency(best_frequency)
         self._kiwi_force_auto = True
         self._on_kiwi_list(
             selected_receivers,

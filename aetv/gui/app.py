@@ -219,6 +219,7 @@ class MainWindow(QMainWindow):
         self.rx.logMessage.connect(self._log)
         self.rx.mapPickerRequested.connect(self.open_kiwi_map)
         self.rx.pathPlannerRequested.connect(self.open_path_planner)
+        self.rx.dialFrequencyChanged.connect(self._on_rx_dial_frequency_changed)
         self.tx.logMessage.connect(self._log)
         self.tx.pttChanged.connect(self.ptt_lamp.set_keyed)
         self.tx.pttChanged.connect(self.rx.on_local_ptt_changed)
@@ -491,6 +492,11 @@ class MainWindow(QMainWindow):
         for name, value in values.items():
             setattr(self.settings, name, value)
         self.settings.rx_source = candidate.rx_source
+        if self.settings.rx_source == "kiwi" and values.get("freq_mhz") is not None:
+            dial_mhz = float(values["freq_mhz"])
+            self.settings.kiwi_dial_mhz = dial_mhz
+            if hasattr(self.rx, "set_kiwi_dial"):
+                self.rx.set_kiwi_dial(dial_mhz)
         save_settings(self.settings)
         self.radio.sync(self.settings)
         frequency = values.get("sdr_frequency_mhz", self.settings.freq_mhz)
@@ -499,6 +505,13 @@ class MainWindow(QMainWindow):
         if self.rx.listening():
             self._restart_rx_after_settings_stop = True
             self.rx.stop()
+
+    def _on_rx_dial_frequency_changed(self, frequency: float) -> None:
+        dial = float(frequency)
+        self.settings.kiwi_dial_mhz = dial
+        self.settings.freq_mhz = dial
+        if hasattr(self, "radio") and hasattr(self.radio, "set_hf_frequency"):
+            self.radio.set_hf_frequency(dial)
 
     def open_settings(self) -> None:
         if self.tx.transmitting():

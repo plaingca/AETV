@@ -20,15 +20,20 @@ from aetv.station import RxState
 class _Preview:
     def __init__(self):
         self.shown = []
+        self.fps_values = []
 
-    def set_rgb(self, frames):
+    def set_rgb(self, frames, fps=None):
         self.shown.append(frames)
+        self.fps_values.append(fps)
 
 
-def _panel(*, emulating: bool):
+def _panel(*, emulating: bool, mode: str | None = None):
+    settings = SimpleNamespace(tx_backend="audio")
+    if mode is not None:
+        settings.mode = mode
     return SimpleNamespace(
         transmitting=lambda: True,
-        station=SimpleNamespace(settings=SimpleNamespace(tx_backend="audio")),
+        station=SimpleNamespace(settings=settings),
         cam_radio=SimpleNamespace(isChecked=lambda: True),
         emulating=lambda: emulating,
         preview=_Preview(),
@@ -44,13 +49,14 @@ def test_webcam_loopback_keeps_source_preview_updating():
     assert panel.preview.shown == [frames]
 
 
-def test_webcam_radio_transmit_still_suppresses_gop_preview():
-    panel = _panel(emulating=False)
-    frames = np.zeros((12, 2, 3, 3), dtype=np.uint8)
+def test_webcam_radio_transmit_keeps_source_preview_updating():
+    panel = _panel(emulating=False, mode="HF-SC22")
+    frames = np.zeros((4, 2, 3, 3), dtype=np.uint8)
 
     TransmitPanel._show_preview(panel, frames)
 
-    assert panel.preview.shown == []
+    assert panel.preview.shown == [frames]
+    assert panel.preview.fps_values == [AETV_MODES["HF-SC22"].fps]
 
 
 def test_mode_selection_requests_reload_before_transmit():

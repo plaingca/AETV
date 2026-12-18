@@ -532,6 +532,7 @@ DataFilePath "{data_path}"
                 capture_output=True,
                 text=True,
                 timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode or not output_path.is_file():
                 raise RuntimeError((proc.stderr or proc.stdout or "P.533 failed").strip())

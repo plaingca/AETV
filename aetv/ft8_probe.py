@@ -125,6 +125,7 @@ def generate_ft8_wav(message: str, output: Path, audio_hz: float = 1000.0) -> Pa
         capture_output=True,
         text=True,
         timeout=20,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode or not output.is_file():
         raise RuntimeError((proc.stderr or proc.stdout or "FT8 generation failed").strip())

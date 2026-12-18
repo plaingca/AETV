@@ -117,3 +117,24 @@ def test_apply_frequency_is_ignored_during_transmit(window, monkeypatch):
     window._apply_rf_settings({"freq_mhz": 14.230123})
     assert window.settings.freq_mhz == original
     monkeypatch.setattr(window.tx, "transmitting", lambda: False)
+
+
+def test_kiwi_tx_dial_syncs_with_top_hf_frequency(window):
+    window.settings.cat_backend = "hamlib"
+    window.settings.hamlib_model = 1
+    window.settings.rx_source = "kiwi"
+    window.settings.kiwi_host = "kiwi.example:8073"
+    window.rx.sync_from_config()
+    window.radio.sync(window.settings)
+    _APP.processEvents()
+
+    window.rx.kiwi_dial.setValue(7.135)
+    _APP.processEvents()
+    assert window.settings.kiwi_dial_mhz == pytest.approx(7.135)
+    assert window.settings.freq_mhz == pytest.approx(7.135)
+    assert window.radio.frequency.value() == pytest.approx(7.135)
+
+    window._apply_rf_settings({"freq_mhz": 14.233})
+    _APP.processEvents()
+    assert window.settings.kiwi_dial_mhz == pytest.approx(14.233)
+    assert window.rx.kiwi_dial.value() == pytest.approx(14.233)

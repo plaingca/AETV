@@ -1109,18 +1109,18 @@ class TransmitPanel(QWidget):
         self.logMessage.emit(message)
 
     def _show_preview(self, frames) -> None:
-        # The high-rate camera subscriber is stopped while TX owns the webcam.
-        # During a local loopback, show each newly captured GOP so the source
-        # preview remains live while the decoded result plays in the RX pane.
-        # Keep radio TX unchanged: painting there has previously destabilized
-        # some Windows webcam/CUDA driver combinations.
-        if (
-            self.transmitting()
-            and (self.cam_radio.isChecked() or self.screen_radio.isChecked())
-            and not self.emulating()
-            and self.station.settings.tx_backend not in {"pluto", "hackrf", "quadrf"}
-        ):
-            return
+        # Show captured live frames directly as TX acquires them (and keep
+        # 4-D GOP previews paced at the active mode's frame rate).
+        if getattr(frames, "ndim", 0) == 4:
+            mode_name = (
+                self._selected_mode_name()
+                if hasattr(self, "_selected_mode_name")
+                else getattr(self.station.settings, "mode", None)
+            )
+            mode = AETV_MODES.get(mode_name) if mode_name else None
+            if mode is not None:
+                self.preview.set_rgb(frames, fps=mode.fps)
+                return
         self.preview.set_rgb(frames)
 
     def _show_camera_preview(self, frame) -> None:

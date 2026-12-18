@@ -293,11 +293,14 @@ def test_typing_kiwi_host_pins_manual_selection():
 
 
 def test_manual_kiwi_tx_dial_keeps_flex_frequency_aligned():
+    emitted = []
     panel = SimpleNamespace(
         kiwi_dial=SimpleNamespace(value=lambda: 7.13),
         station=SimpleNamespace(
             settings=SimpleNamespace(kiwi_dial_mhz=21.088, freq_mhz=21.088)
         ),
+        dialFrequencyChanged=SimpleNamespace(emit=emitted.append),
+        _emit_dial_frequency=lambda freq: panel.dialFrequencyChanged.emit(float(freq)),
         _recommended_receiver=object(),
         auto_kiwi=SimpleNamespace(isChecked=lambda: False),
         source=SimpleNamespace(currentData=lambda: "kiwi"),
@@ -305,7 +308,42 @@ def test_manual_kiwi_tx_dial_keeps_flex_frequency_aligned():
     ReceivePanel._on_kiwi_dial_changed(panel)
     assert panel.station.settings.kiwi_dial_mhz == 7.13
     assert panel.station.settings.freq_mhz == 7.13
+    assert emitted == [7.13]
     assert panel._recommended_receiver is None
+
+
+def test_list_audio_devices_windows_uses_create_no_window(monkeypatch):
+    import json
+    import subprocess
+    from aetv import audio_io
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps([
+                {
+                    "index": 0,
+                    "name": "Speakers",
+                    "channels": 2,
+                    "default_samplerate": 48000.0,
+                    "is_default": True,
+                }
+            ]),
+        )
+
+    monkeypatch.setattr(audio_io.os, "name", "nt")
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(audio_io, "_audio_helper_command", lambda: ["AETV-Audio.exe"])
+    monkeypatch.setattr(audio_io.subprocess, "run", fake_run)
+
+    devices = audio_io.list_audio_devices("output")
+
+    assert len(devices) == 1
+    assert calls[0][0] == ["AETV-Audio.exe", "--audio-probe", "output"]
+    assert calls[0][1]["creationflags"] == 0x08000000
 
 
 def test_rf_pair_selector_retains_current_path_when_all_candidates_are_bad():
