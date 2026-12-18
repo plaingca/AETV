@@ -21,7 +21,7 @@ from math import gcd
 from typing import Callable, Iterable
 
 import numpy as np
-from scipy import signal
+from scipy import fft, signal
 
 from . import beacon, golay
 
@@ -712,10 +712,12 @@ def acquire_hf(
     n_pairs = HF_PREAMBLE_REPEATS // 2
     nc_weight = float(n_pairs) + 2.5
 
-    # Precompute FFTs once for fast batched coarse CFO grid correlation
-    n_fft = int(2 ** np.ceil(np.log2(len(z_filt) + pol_len)))
-    base_ker_f = np.fft.fft(np.conj(base_p[::-1]), n=n_fft)
-    pol_ker_f = np.fft.fft(np.conj(pol_tmpl[::-1]), n=n_fft)
+    # Precompute FFTs once using next_fast_len + complex64 for fast coarse CFO scanning.
+    # Final CFO refinement and Golay header verification stay in complex128.
+    n_fft = int(fft.next_fast_len(len(z_filt) + pol_len))
+    z_filt32 = z_filt.astype(np.complex64, copy=False)
+    base_ker_f = np.fft.fft(np.conj(base_p[::-1]).astype(np.complex64), n=n_fft)
+    pol_ker_f = np.fft.fft(np.conj(pol_tmpl[::-1]).astype(np.complex64), n=n_fft)
     valid_pair_len = len(z_filt) - pair_len + 1
     valid_pol_len = len(z_filt) - pol_len + 1
     pair_off0 = pair_len - 1
@@ -731,8 +733,8 @@ def acquire_hf(
     grid_scores = np.empty((len(cfo_grid), cand_count), dtype=np.float64)
     n_idx = np.arange(len(z_filt), dtype=np.float64)
     for g_idx, cfo_cand in enumerate(cfo_grid):
-        z_cand = z_filt * np.exp(-2j * np.pi * ((cfo_cand * n_idx / profile.fs) % 1.0))
-        z_f = np.fft.fft(z_cand, n=n_fft)
+        rot = np.exp(-2j * np.pi * ((cfo_cand * n_idx / profile.fs) % 1.0)).astype(np.complex64)
+        z_f = np.fft.fft(z_filt32 * rot, n=n_fft)
         c_pair = np.fft.ifft(z_f * base_ker_f)[pair_off0 : pair_off0 + valid_pair_len]
         s_pair = np.abs(c_pair) / denom_pair
         c_pol = np.fft.ifft(z_f * pol_ker_f)[pol_off0 : pol_off0 + valid_pol_len]
