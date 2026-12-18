@@ -858,6 +858,8 @@ class KiwiStatus:
     rssi_db: float = float("nan")
     message: str = ""
     mode: str = ""
+    compressed: bool = False
+    manual_gain_db: int = 50
 
 
 class KiwiExternalApiDisabled(RuntimeError):
@@ -918,7 +920,8 @@ class KiwiCapture:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._retry_delay = 2.0
-        self.status = KiwiStatus(host=self.host)
+        self._man_gain = 50
+        self.status = KiwiStatus(host=self.host, manual_gain_db=self._man_gain)
 
     @property
     def center_khz(self) -> float:
@@ -1072,6 +1075,14 @@ class KiwiCapture:
         adpcm = ImaAdpcmDecoder()
         handshake_deadline = time.monotonic() + _HANDSHAKE_TIMEOUT_S
         last_snd_at = time.monotonic()
+        self._man_gain = 50
+        self.status.manual_gain_db = self._man_gain
+        self.status.compressed = False
+        compression_resent = False
+        level_peak = 0.0
+        level_window_start = time.monotonic()
+        last_gain_adjust = 0.0
+        gain_adjustments = 0
 
         async with websockets.connect(
             uri,
@@ -1128,18 +1139,9 @@ class KiwiCapture:
                             self.status.mode = "usb" if self.use_usb else "iq"
                             self._retry_delay = 2.0
                             self.status.sample_rate = float(kiwi_rate)
-                            if self.use_usb:
-                                low_cut, high_cut = self.usb_cutoffs
-                                self.status.message = (
-                                    f"Kiwi tuned USB: dial {self.dial_mhz:.6f} MHz · "
-                                    f"{low_cut}–{high_cut} Hz"
-                                )
-                            else:
-                                self.status.message = (
-                                    f"Kiwi tuned IQ: TX dial {self.dial_mhz:.6f} MHz · "
-                                    f"IQ center {self.center_khz:.3f} kHz"
-                                )
+                            self.status.message = self._tuned_message(compressed=False)
                             last_snd_at = time.monotonic()
+                            level_window_start = last_snd_at
                             self._on_status(self.status)
                         continue
 
@@ -1149,6 +1151,19 @@ class KiwiCapture:
                     flags = body[0]
                     sequence = struct.unpack_from("<I", body, 1)[0]
                     is_stereo = bool(flags & SND_FLAG_STEREO)
+                    is_compressed = bool(flags & SND_FLAG_COMPRESSED)
+                    prev_compressed = self.status.compressed
+                    self.status.compressed = is_compressed
+                    if not is_stereo and is_compressed:
+                        if not compression_resent:
+                            await ws.send("SET compression=0")
+                            compression_resent = True
+                        if not prev_compressed:
+                            self.status.message = self._tuned_message(compressed=True)
+                            self._on_status(self.status)
+                    elif prev_compressed and not is_compressed:
+                        self.status.message = self._tuned_message(compressed=False)
+                        self._on_status(self.status)
                     if last_sequence is not None and sequence != ((last_sequence + 1) & 0xFFFFFFFF):
                         # TCP preserves packets, so a sequence jump means the Kiwi
                         # dropped samples. Reset decoder state and notify modem.
@@ -1162,6 +1177,7 @@ class KiwiCapture:
                     self.status.rssi_db = smeter / 10.0 - 127.0
                     payload = body[SND_HEADER:]
 
+                    audio = np.zeros(0, dtype=np.float32)
                     if is_stereo:
                         if len(payload) <= IQ_GPS_HEADER:
                             continue
@@ -1180,7 +1196,7 @@ class KiwiCapture:
                     else:
                         mono = _decode_snd_audio(
                             payload,
-                            compressed=bool(flags & SND_FLAG_COMPRESSED),
+                            compressed=is_compressed,
                             little_endian=bool(flags & SND_FLAG_LITTLE_ENDIAN),
                             adpcm=adpcm,
                         )
@@ -1191,9 +1207,51 @@ class KiwiCapture:
                             if audio.size:
                                 self.ring.write(audio)
                                 self._session_had_samples = True
+
+                    if audio.size:
+                        chunk_peak = float(np.max(np.abs(audio)))
+                        if chunk_peak > level_peak:
+                            level_peak = chunk_peak
+                    adc_ovfl = bool(flags & SND_FLAG_ADC_OVFL)
+                    now_gain = last_snd_at
+                    if (
+                        gain_adjustments < 3
+                        and (now_gain - level_window_start) >= 2.0
+                        and (now_gain - last_gain_adjust) >= 4.0
+                    ):
+                        new_gain = self._man_gain
+                        if (level_peak > 0.90 or adc_ovfl) and self._man_gain > 20:
+                            new_gain = max(20, self._man_gain - 15)
+                        elif 0.0 < level_peak < 0.004 and self._man_gain < 80:
+                            new_gain = min(80, self._man_gain + 15)
+                        level_peak = 0.0
+                        level_window_start = now_gain
+                        if new_gain != self._man_gain:
+                            self._man_gain = new_gain
+                            gain_adjustments += 1
+                            last_gain_adjust = now_gain
+                            self.status.manual_gain_db = self._man_gain
+                            await ws.send(
+                                f"SET agc=0 hang=0 thresh=-100 slope=6 decay=1000 manGain={self._man_gain}"
+                            )
+                            self.status.message = self._tuned_message(compressed=self.status.compressed)
+                            self._on_status(self.status)
             finally:
                 keepalive.cancel()
                 await asyncio.gather(keepalive, return_exceptions=True)
+
+    def _tuned_message(self, *, compressed: bool) -> str:
+        codec_tag = "ADPCM" if compressed else "PCM"
+        if self.use_usb:
+            low_cut, high_cut = self.usb_cutoffs
+            return (
+                f"Kiwi tuned USB ({codec_tag}): dial {self.dial_mhz:.6f} MHz · "
+                f"{low_cut}–{high_cut} Hz"
+            )
+        return (
+            f"Kiwi tuned IQ ({codec_tag}): TX dial {self.dial_mhz:.6f} MHz · "
+            f"IQ center {self.center_khz:.3f} kHz"
+        )
 
     def _make_converter(self, kiwi_rate: float, *, usb: bool):
         if usb:
@@ -1216,6 +1274,9 @@ class KiwiCapture:
         await ws.send("SET genattn=0")
         await ws.send("SET gen=0 mix=-1")
         await ws.send("SET de_emp=0")
+        # Request uncompressed 16-bit PCM before and after mode selection so
+        # even the very first SND packet arrives uncompressed.
+        await ws.send("SET compression=0")
         if self.use_usb:
             low_cut, high_cut = self.usb_cutoffs
             await ws.send(
@@ -1228,7 +1289,9 @@ class KiwiCapture:
                 f"SET mod=iq low_cut=-5500 high_cut=5500 freq={center:.3f}"
             )
         # Retain linear modem amplitude envelope by disabling AGC and ADPCM.
-        await ws.send("SET agc=0 hang=0 thresh=-100 slope=6 decay=1000 manGain=50")
+        await ws.send(
+            f"SET agc=0 hang=0 thresh=-100 slope=6 decay=1000 manGain={self._man_gain}"
+        )
         await ws.send("SET compression=0")
         await ws.send(f"SET ident_user={urllib.parse.quote(self.user, safe='')}")
         await ws.send("SET keepalive")

@@ -515,6 +515,10 @@ def test_usb_mode_selected_for_narrowband_and_iq_for_wideband():
         assert cap.use_usb is True
         asyncio.run(cap._tune(sock, 11998.9))
         assert expected_mod in sock.sent
+        comp_idx = sock.sent.index("SET compression=0")
+        mod_idx = sock.sent.index(expected_mod)
+        assert comp_idx < mod_idx, "SET compression=0 must be sent before SET mod=usb"
+        assert sock.sent.count("SET compression=0") >= 2
 
     iq_sock = FakeSocket()
     cap_v7 = KiwiCapture("kiwi.example:8073", 7.088, 5000, 24000, ring=None, passband_hz=(500.0, 9500.0))
@@ -652,7 +656,10 @@ def test_snd_frame_handles_usb_compressed_and_badp_redirect_errors(monkeypatch):
 
     asyncio.run(stop_after_stream())
     assert cap.status.mode == "usb"
+    assert "(ADPCM)" in cap.status.message
+    assert cap.status.compressed is True
     assert round(cap.status.rssi_db, 1) == round(720 / 10.0 - 127.0, 1)
+    assert cap._tuned_message(compressed=False).startswith("Kiwi tuned USB (PCM):")
     samples, total = ring.snapshot()
     assert total >= 500
     assert np.max(np.abs(samples)) > 0.05

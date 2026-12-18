@@ -656,10 +656,15 @@ def acquire_hf(
     audio: np.ndarray,
     profile: HFVideoProfile,
     *,
-    max_bins: int = 3,
+    max_bins: int = 4,
     min_score: float = 0.24,
 ) -> HFAcquisition:
-    """Acquire unambiguous polarity-marked preamble & Golay header on HF channels."""
+    """Acquire unambiguous polarity-marked preamble & Golay header on HF channels.
+
+    Searches a direct coarse CFO grid across ``[-max_bins*rs, +max_bins*rs]``
+    at ``rs/4`` (12.5 Hz) spacing so in-band CW birdies or QRM heterodynes
+    cannot hijack the initial CFO estimate.
+    """
     vals = np.asarray(audio, dtype=np.float64).reshape(-1)
     scale = _impulse_robust_scale(vals)
     if scale <= 1e-12 or not np.isfinite(scale):
@@ -680,22 +685,10 @@ def acquire_hf(
     if len(z_filt) < p_samples + profile.header_samples:
         raise ValueError("Signal too short for HF acquisition")
 
-    # Initial fractional CFO estimate from repeated preamble autocorrelation
-    w = (HF_PREAMBLE_REPEATS - 1) * m
-    ac_mag, ac_complex = _preamble_autocorr(z_filt, m, w)
-    if ac_mag.size == 0:
-        raise ValueError("Signal too short for autocorrelation")
-    peak_idx = int(np.argmax(ac_mag))
-    frac_cfo = float(np.angle(ac_complex[peak_idx]) / (2.0 * np.pi * (m / profile.fs)))
-
     tmpl = preamble_template(profile)
-    # 2-symbol noncoherent sub-templates: repeats [0..4] (pairs of +P) plus polarity pair (+P, -P)
     pair_len = 2 * m
-    base_p = tmpl[p_cp : p_cp + 2 * m]
-    pol_p = np.concatenate([tmpl[p_cp + (HF_PREAMBLE_REPEATS - 1) * m : p_cp + HF_PREAMBLE_REPEATS * m + ncp],
-                            tmpl[p_cp + HF_PREAMBLE_REPEATS * m + ncp : p_cp + HF_PREAMBLE_REPEATS * m + ncp + nsym]])
-    # Pol_p aligns at start + p_cp + (HF_PREAMBLE_REPEATS - 1)*m + ... simplify using exact indices inside tmpl:
-    pol_offset = p_cp + HF_PREAMBLE_REPEATS * m - m  # starts at last repeat of +P (160) + ncp(40) + +P(160) + ncp(40) + -P(160) = 560 samples
+    base_p = tmpl[p_cp : p_cp + pair_len]
+    pol_offset = p_cp + HF_PREAMBLE_REPEATS * m - m
     pol_tmpl = tmpl[pol_offset:]
     pol_len = len(pol_tmpl)
 
@@ -713,90 +706,329 @@ def acquire_hf(
     if cand_count <= 0:
         raise ValueError("Signal shorter than preamble")
 
-    best_score = -1.0
-    best_offset = 0
-    best_bin = 0
+    denom_pair = np.sqrt(np.maximum(win_e_pair, 1e-3 * pair_len * mean_p) * base_e)
+    denom_pol = np.sqrt(np.maximum(win_e_pol, 1e-3 * pol_len * mean_p) * pol_e)
+    denom_full = np.sqrt(np.maximum(win_e_full[:cand_count], 1e-3 * len(tmpl) * mean_p) * tmpl_e)
+    n_pairs = HF_PREAMBLE_REPEATS // 2
+    nc_weight = float(n_pairs) + 2.5
 
-    for k in range(-max_bins, max_bins + 1):
-        cfo_cand = frac_cfo + k * profile.rs
-        z_cand = freq_correct(z_filt, cfo_cand, profile.fs)
+    # Precompute FFTs once for fast batched coarse CFO grid correlation
+    n_fft = int(2 ** np.ceil(np.log2(len(z_filt) + pol_len)))
+    base_ker_f = np.fft.fft(np.conj(base_p[::-1]), n=n_fft)
+    pol_ker_f = np.fft.fft(np.conj(pol_tmpl[::-1]), n=n_fft)
+    valid_pair_len = len(z_filt) - pair_len + 1
+    valid_pol_len = len(z_filt) - pol_len + 1
+    pair_off0 = pair_len - 1
+    pol_off0 = pol_len - 1
 
-        # Coherent full template match
-        c_full = signal.fftconvolve(z_cand, np.conj(tmpl[::-1]), mode="valid")
-        s_full = np.abs(c_full[:cand_count]) / np.sqrt(
-            np.maximum(win_e_full[:cand_count], 1e-3 * len(tmpl) * mean_p) * tmpl_e
-        )
+    grid_step = profile.rs / 4.0  # 12.5 Hz step
+    n_half = int(round((max_bins * profile.rs) / grid_step))
+    cfo_grid = np.arange(-n_half, n_half + 1, dtype=np.float64) * grid_step
 
-        # Non-coherent sub-block combine (immune to MPD phase rotation over 260 ms!)
-        # Combines 5 pairs of (+P,+P) AND the unambiguous (+P, +P_cp, +P, -P_cp, -P) polarity transition
-        c_pair = signal.fftconvolve(z_cand, np.conj(base_p[::-1]), mode="valid")
-        s_pair = np.abs(c_pair) / np.sqrt(
-            np.maximum(win_e_pair, 1e-3 * pair_len * mean_p) * base_e
-        )
-        c_pol = signal.fftconvolve(z_cand, np.conj(pol_tmpl[::-1]), mode="valid")
-        s_pol = np.abs(c_pol) / np.sqrt(
-            np.maximum(win_e_pol, 1e-3 * pol_len * mean_p) * pol_e
-        )
+    # Keep per-(cfo, offset) score grid so Zadoff-Chu time-frequency ambiguity
+    # ridges (same time within +-15 samples, different integer carrier bin) are
+    # all evaluated against the Golay header instead of suppressing each other.
+    grid_scores = np.empty((len(cfo_grid), cand_count), dtype=np.float64)
+    n_idx = np.arange(len(z_filt), dtype=np.float64)
+    for g_idx, cfo_cand in enumerate(cfo_grid):
+        z_cand = z_filt * np.exp(-2j * np.pi * ((cfo_cand * n_idx / profile.fs) % 1.0))
+        z_f = np.fft.fft(z_cand, n=n_fft)
+        c_pair = np.fft.ifft(z_f * base_ker_f)[pair_off0 : pair_off0 + valid_pair_len]
+        s_pair = np.abs(c_pair) / denom_pair
+        c_pol = np.fft.ifft(z_f * pol_ker_f)[pol_off0 : pol_off0 + valid_pol_len]
+        s_pol = np.abs(c_pol) / denom_pol
 
         nc_score = np.zeros(cand_count, dtype=np.float64)
-        for rep_pair in range(HF_PREAMBLE_REPEATS // 2):
+        for rep_pair in range(n_pairs):
             beg = p_cp + rep_pair * pair_len
             nc_score += s_pair[beg : beg + cand_count]
-        # Polarity section weighted strongly (2.5x) to break 160-sample periodicity cleanly
-        nc_score = (nc_score + 2.5 * s_pol[pol_offset : pol_offset + cand_count]) / (HF_PREAMBLE_REPEATS // 2 + 2.5)
+        grid_scores[g_idx] = (nc_score + 2.5 * s_pol[pol_offset : pol_offset + cand_count]) / nc_weight
 
-        combined = np.maximum(s_full, nc_score)
-        off = int(np.argmax(combined))
-        sc = float(combined[off])
-        if sc > best_score:
-            best_score = sc
-            best_offset = off
-            best_bin = k
+    # Extract up to 5 distinct 2-D (cfo, offset) peaks
+    top_peaks: list[tuple[int, float]] = []
+    work = grid_scores.copy()
+    cfo_supp = max(1, int(round(0.75 * profile.rs / grid_step)))
+    for _ in range(5):
+        flat_idx = int(np.argmax(work))
+        g_idx, off = divmod(flat_idx, cand_count)
+        sc = float(work[g_idx, off])
+        if sc <= 0.0:
+            break
+        top_peaks.append((off, float(cfo_grid[g_idx])))
+        g_lo = max(0, g_idx - cfo_supp)
+        g_hi = min(len(cfo_grid), g_idx + cfo_supp + 1)
+        o_lo = max(0, off - nsym)
+        o_hi = min(cand_count, off + nsym + 1)
+        work[g_lo:g_hi, o_lo:o_hi] = -1.0
 
-    if best_score < min_score:
-        raise ValueError(f"HF preamble not detected (score={best_score:.3f} < {min_score:.3f})")
+    if not top_peaks:
+        raise ValueError("HF preamble not detected (no peaks)")
 
-    coarse_cfo = frac_cfo + best_bin * profile.rs
-    u0 = best_offset + p_cp
-    u1 = u0 + HF_PREAMBLE_REPEATS * m
-    rep_seg = z_filt[u0:u1]
-    if len(rep_seg) >= 2 * m:
-        adj = rep_seg[m:] * np.conj(rep_seg[:-m])
-        refined_frac = float(np.angle(np.sum(adj)) / (2.0 * np.pi * (m / profile.fs)))
-        int_bins = int(round((coarse_cfo - refined_frac) / profile.rs))
-        total_cfo = refined_frac + int_bins * profile.rs
-    else:
-        total_cfo = coarse_cfo
-
-    # Verify Golay mode header using local preamble end (+P, -P) channel (minimal time gap to header!)
-    z_cfo = freq_correct(z, total_cfo, profile.fs)
     p = zc_pilot(profile.carriers).astype(np.complex128)
-    data_start = best_offset + p_samples
-    h_p = demod_window(z_cfo, best_offset + p_cp + (HF_PREAMBLE_REPEATS - 2) * m, profile) / p
-    h_p = 0.5 * (h_p + demod_window(z_cfo, best_offset + p_cp + (HF_PREAMBLE_REPEATS - 1) * m, profile) / p)
-    h_p = 0.5 * h_p + 0.25 * (
-        demod_window(z_cfo, best_offset + p_cp + HF_PREAMBLE_REPEATS * m + ncp, profile) / p
-        - demod_window(z_cfo, best_offset + p_cp + HF_PREAMBLE_REPEATS * m + ncp + nsym, profile) / p
-    )
-    h_scale = max(float(np.median(np.abs(h_p))), 1e-9)
-    h_denom = np.abs(h_p) ** 2 + 1e-3 * h_scale**2
-
     exp_hdr = _header_carriers(profile)
     exp_norm = float(np.linalg.norm(exp_hdr))
-    hdr_scores = []
-    for s in range(HF_HEADER_SYMS):
-        r_hdr = demod_window(z_cfo, data_start + s * nsym + ncp, profile)
-        eq_hdr = r_hdr * np.conj(h_p) / h_denom
-        hdr_scores.append(
-            float(np.abs(np.vdot(exp_hdr, eq_hdr)) / max(exp_norm * float(np.linalg.norm(eq_hdr)), 1e-12))
+    best_cand: HFAcquisition | None = None
+    best_key: tuple[int, float] = (-1, -1.0)
+
+    for off, coarse_cfo in top_peaks:
+        u0 = off + p_cp
+        u1 = u0 + HF_PREAMBLE_REPEATS * m
+        rep_seg = z_filt[u0:u1]
+        if len(rep_seg) >= 2 * m:
+            adj = rep_seg[m:] * np.conj(rep_seg[:-m])
+            refined_frac = float(np.angle(np.sum(adj)) / (2.0 * np.pi * (m / profile.fs)))
+            int_bins = int(round((coarse_cfo - refined_frac) / profile.rs))
+            total_cfo = refined_frac + int_bins * profile.rs
+        else:
+            total_cfo = coarse_cfo
+
+        z_cand = freq_correct(z_filt, total_cfo, profile.fs)
+        c_full = signal.fftconvolve(z_cand, np.conj(tmpl[::-1]), mode="valid")
+        s_full_at = float(np.abs(c_full[off]) / denom_full[off])
+
+        c_pair = signal.fftconvolve(z_cand, np.conj(base_p[::-1]), mode="valid")
+        s_pair = np.abs(c_pair) / denom_pair
+        c_pol = signal.fftconvolve(z_cand, np.conj(pol_tmpl[::-1]), mode="valid")
+        s_pol = np.abs(c_pol) / denom_pol
+        nc_at = sum(float(s_pair[off + p_cp + rp * pair_len]) for rp in range(n_pairs))
+        nc_at = (nc_at + 2.5 * float(s_pol[off + pol_offset])) / nc_weight
+        combined = max(s_full_at, nc_at)
+        if combined < min_score:
+            continue
+
+        # Verify Golay mode header using local preamble end (+P, -P) channel
+        z_cfo = freq_correct(z, total_cfo, profile.fs)
+        data_start = off + p_samples
+        h_p = demod_window(z_cfo, off + p_cp + (HF_PREAMBLE_REPEATS - 2) * m, profile) / p
+        h_p = 0.5 * (h_p + demod_window(z_cfo, off + p_cp + (HF_PREAMBLE_REPEATS - 1) * m, profile) / p)
+        h_p = 0.5 * h_p + 0.25 * (
+            demod_window(z_cfo, off + p_cp + HF_PREAMBLE_REPEATS * m + ncp, profile) / p
+            - demod_window(z_cfo, off + p_cp + HF_PREAMBLE_REPEATS * m + ncp + nsym, profile) / p
         )
-    header_score = float(np.mean(hdr_scores))
-    return HFAcquisition(
-        preamble_start=best_offset,
-        freq_offset=total_cfo,
-        metric=best_score,
-        header_score=header_score,
+        h_scale = max(float(np.median(np.abs(h_p))), 1e-9)
+        h_denom = np.abs(h_p) ** 2 + 1e-3 * h_scale**2
+        hdr_scores = []
+        for s in range(HF_HEADER_SYMS):
+            r_hdr = demod_window(z_cfo, data_start + s * nsym + ncp, profile)
+            eq_hdr = r_hdr * np.conj(h_p) / h_denom
+            hdr_scores.append(
+                float(np.abs(np.vdot(exp_hdr, eq_hdr)) / max(exp_norm * float(np.linalg.norm(eq_hdr)), 1e-12))
+            )
+        header_score = float(np.mean(hdr_scores))
+        key = (1 if header_score >= 0.25 else 0, combined)
+        if key > best_key:
+            best_key = key
+            best_cand = HFAcquisition(
+                preamble_start=off,
+                freq_offset=total_cfo,
+                metric=combined,
+                header_score=header_score,
+            )
+
+    if best_cand is None:
+        max_sc = float(np.max(grid_scores))
+        raise ValueError(f"HF preamble not detected (score={max_sc:.3f} < {min_score:.3f})")
+    return best_cand
+
+
+@dataclass(frozen=True)
+class HFBlindAcquisition:
+    payload_start: int
+    freq_offset: float
+    timing_metric: float
+    pilot_score: float
+    gop_phase: int
+    beacon: beacon.AETVBeaconResult
+
+
+def _estimate_continuous_frame_channels(
+    pilots: np.ndarray,
+    profile: HFVideoProfile,
+) -> tuple[np.ndarray, float]:
+    """Estimate `(L, ds, nc)` data channels and noise variance over `L` continuous frames."""
+    nf_in, nc = pilots.shape
+    ds = profile.data_syms_per_frame
+    spf = profile.syms_per_frame
+    stats = HFChannelStats(profile)
+    stats.update_profile(pilots, window_shift=0)
+    sup = stats.support(4.0)
+    if sup is None or stats.profile_weight < 8.0 or sup[2] < 3.5:
+        est, n0 = _fallback_linear_estimate(pilots, None, profile)
+        return est, n0
+
+    projector, rank = _delay_projection(stats, sup, 0)
+    hs = pilots @ projector.T
+    residual_scale = float(nc) / max(nc - rank, 1)
+    n0 = float(np.mean(np.abs(pilots - hs) ** 2)) * residual_scale
+    pwr = float(np.mean(np.abs(pilots) ** 2))
+    n0 = max(n0, pwr * 1e-7)
+    out = np.empty((nf_in, ds, nc), dtype=np.complex128)
+    for f in range(nf_in):
+        before = hs[f]
+        after = hs[f + 1] if (f + 1) < nf_in else before
+        common = float(np.angle(np.vdot(before, after)))
+        al_after = after * np.exp(-1j * common)
+        for s in range(ds):
+            frac = (s + 1) / float(spf)
+            out[f, s] = ((1.0 - frac) * before + frac * al_after) * np.exp(1j * frac * common)
+    return out, n0
+
+
+def blind_acquire_hf(
+    audio: np.ndarray,
+    profile: HFVideoProfile,
+    *,
+    max_bins: int = 4,
+) -> HFBlindAcquisition:
+    """Acquire a mid-broadcast HF SC-FDE stream using CP, pilots, and beacon phase."""
+    vals = np.asarray(audio, dtype=np.float64).reshape(-1)
+    fs = profile.fs
+    if len(vals) < 6 * fs:
+        raise ValueError("HF blind acquisition needs at least 6 seconds of signal")
+    scale = _impulse_robust_scale(vals)
+    if scale <= 1e-12 or not np.isfinite(scale):
+        raise ValueError("No signal energy for HF blind acquisition")
+    vals = vals / scale
+
+    m = profile.m
+    ncp = profile.ncp
+    nsym = profile.nsym
+    spf = profile.syms_per_frame
+    ds = profile.data_syms_per_frame
+    nc = profile.carriers
+    n_fg = profile.frames_per_gop
+    bpf = profile.beacon_per_frame
+    min_frames = (beacon.SUPERFRAME_LEN + bpf - 1) // bpf
+
+    # 1. Analytic CP timing so CFO rotates rather than cancels CP correlation
+    analytic = signal.hilbert(vals)
+    prod = analytic[m:] * np.conj(analytic[:-m])
+    ker = np.ones(ncp, dtype=np.float64)
+    corr = signal.fftconvolve(prod, ker, mode="valid")
+    pwr = np.abs(analytic) ** 2
+    e1 = signal.fftconvolve(pwr[:-m], ker, mode="valid")
+    e2 = signal.fftconvolve(pwr[m:], ker, mode="valid")
+    floor = 1e-3 * ncp * (float(np.mean(pwr)) + 1e-12)
+    cp_metric = np.abs(corr) / np.sqrt(np.maximum(e1, floor) * np.maximum(e2, floor))
+    phase_scores = np.array([float(np.mean(cp_metric[off::nsym])) for off in range(nsym)])
+    sym_off = int(np.argmax(phase_scores))
+    timing_metric = float(phase_scores[sym_off])
+    if timing_metric < 0.18:
+        raise ValueError(f"HF blind CP timing too weak ({timing_metric:.2f})")
+
+    starts = np.arange(sym_off, len(vals) - nsym + 1, nsym, dtype=np.int64)
+    if len(starts) < min_frames * spf + 1:
+        raise ValueError("Too few symbols for HF blind acquisition")
+
+    # 2. Fractional CFO from all symbol CPs on analytic signal
+    cp_idx = starts[:, None] + np.arange(ncp, dtype=np.int64)[None, :]
+    frac_cfo = float(
+        np.angle(np.sum(analytic[cp_idx + m] * np.conj(analytic[cp_idx]))) * fs / (2.0 * np.pi * m)
     )
+
+    z = to_baseband(vals, profile)
+    z_frac = freq_correct(z, frac_cfo, fs)
+    useful = starts + ncp - profile.demod_backoff
+    # Demodulate all carrier bins around baseband in one vectorized FFT
+    # Note: baseband_frequencies = (carrier0_hz - fcenter_hz) + rs * k
+    bin0 = int(round((profile.carrier0_hz - profile.fcenter_hz) / profile.rs))
+    car_bins = bin0 + np.arange(nc, dtype=np.int64)
+    win_idx = np.clip(useful[:, None] + np.arange(m, dtype=np.int64)[None, :], 0, len(z_frac) - 1)
+    spectra = (2.0 / m) * np.fft.fft(z_frac[win_idx], axis=1)
+
+    pilot = zc_pilot(nc).astype(np.complex128)
+    best_p_score = -1.0
+    best_bin = 0
+    best_phase = 0
+    for k_bin in range(-max_bins, max_bins + 1):
+        cand_syms = spectra[:, (car_bins + k_bin) % m]
+        for phase in range(spf):
+            est = cand_syms[phase::spf] / pilot[None, :]
+            epwr = float(np.mean(np.abs(est) ** 2))
+            if epwr <= 1e-18:
+                continue
+            t_coh = float(np.abs(np.mean(est[:-1] * np.conj(est[1:]))) / epwr) if len(est) > 1 else 0.0
+            f_coh = float(np.abs(np.mean(est[:, :-1] * np.conj(est[:, 1:]))) / epwr) if nc > 1 else 0.0
+            sc = 0.5 * (t_coh + f_coh)
+            if sc > best_p_score:
+                best_p_score = sc
+                best_bin = k_bin
+                best_phase = phase
+
+    if best_p_score < 0.16:
+        raise ValueError(f"HF blind pilot confidence too low ({best_p_score:.2f})")
+
+    freq_offset = frac_cfo + best_bin * profile.rs
+    z_cfo = freq_correct(z, freq_offset, fs)
+    syms_all = (2.0 / m) * np.fft.fft(z_cfo[win_idx], axis=1)[:, car_bins % m]
+    n_frames = (len(syms_all) - best_phase) // spf
+    if n_frames < min_frames:
+        raise ValueError("Insufficient complete frames for HF blind beacon")
+    pilots = syms_all[best_phase : best_phase + n_frames * spf : spf] / pilot[None, :]
+    freq_offset += _pilot_residual_cfo_hz(pilots, profile.pilot_interval_s)
+
+    # 3. Re-demodulate with refined CFO and equalize all L frames once
+    z_cfo = freq_correct(z, freq_offset, fs)
+    syms_all = (2.0 / m) * np.fft.fft(z_cfo[win_idx], axis=1)[:, car_bins % m]
+    frame_starts = starts[best_phase : best_phase + n_frames * spf : spf]
+    sym_grid = syms_all[best_phase : best_phase + n_frames * spf].reshape(n_frames, spf, nc)
+    pilots = sym_grid[:, 0, :] / pilot[None, :]
+    h_frames, n0 = _estimate_continuous_frame_channels(pilots, profile)
+
+    slots_per_frame = ds * nc * 2
+    u_frames = np.empty((n_frames, slots_per_frame), dtype=np.float64)
+    var_frames = np.empty((n_frames, ds), dtype=np.float64)
+    sqrt2 = float(np.sqrt(2.0))
+    for f in range(n_frames):
+        for s in range(ds):
+            r = sym_grid[f, 1 + s]
+            h = h_frames[f, s]
+            ph = np.abs(h) ** 2
+            gk = ph / np.maximum(ph + n0, 1e-18)
+            g_mean = float(np.clip(np.mean(gk), 1e-4, 1.0))
+            y_freq = r * np.conj(h) / np.maximum(ph + n0, 1e-18)
+            y_t = (np.fft.ifft(y_freq) * np.sqrt(nc)) / g_mean
+            u_frames[f, s * nc * 2 : (s + 1) * nc * 2 : 2] = np.real(y_t) * sqrt2
+            u_frames[f, s * nc * 2 + 1 : (s + 1) * nc * 2 : 2] = np.imag(y_t) * sqrt2
+            var_frames[f, s] = max((1.0 - g_mean) / g_mean, 1e-6)
+
+    layout = build_slot_layout(profile)
+    rel_beacon_slots = [
+        layout.beacon_slot_indices[fg * bpf : (fg + 1) * bpf] - fg * slots_per_frame
+        for fg in range(n_fg)
+    ]
+
+    # 4. Test all GOP phases against the deterministic per-frame beacon positions
+    la_need = nsym
+    for p_phase in range(n_fg):
+        rem_frames = n_frames - p_phase
+        if rem_frames < min_frames:
+            continue
+        b_list = []
+        for f_off in range(rem_frames):
+            fg = f_off % n_fg
+            rslots = rel_beacon_slots[fg]
+            b_raw = u_frames[p_phase + f_off, rslots]
+            b_var = var_frames[p_phase + f_off, rslots // (nc * 2)]
+            b_list.append(np.clip(b_raw / (1.0 + b_var), -2.0, 2.0))
+        b_stream = np.concatenate(b_list)
+        found = beacon.find_beacon_superframe(b_stream, threshold=0.35, expected_mode=profile.mode_index)
+        if found is not None and found.mode_index == profile.mode_index:
+            payload_start = int(frame_starts[p_phase])
+            avail_gops = (len(vals) - payload_start - la_need) // profile.gop_samples
+            if avail_gops < 1:
+                continue
+            payload_start += (avail_gops - 1) * profile.gop_samples
+            return HFBlindAcquisition(
+                payload_start=payload_start,
+                freq_offset=float(freq_offset),
+                timing_metric=timing_metric,
+                pilot_score=best_p_score,
+                gop_phase=p_phase,
+                beacon=found,
+            )
+
+    raise ValueError("HF blind acquisition has not decoded a matching beacon yet")
 
 
 # ---------------------------------------------------------------------------
@@ -1289,17 +1521,20 @@ class HFVideoTransmitter:
         self._gop_mask = _smooth_data_mask_for_gop(self.profile)
         self._gop_count = 0
         self._chip_buffer = np.zeros(0, dtype=np.float64)
-        self._beacon_frame_cursor = self.start_frame
+        self._chips_emitted = 0
 
     def _next_beacon_chips(self, count: int) -> np.ndarray:
         while len(self._chip_buffer) < count:
+            frame_idx = (
+                self.start_frame + self._chips_emitted // beacon.BEACON_CHIPS_PER_FRAME
+            ) % (beacon.MAX_FRAME_COUNTER + 1)
             sf = beacon.encode_superframe(
-                self._beacon_frame_cursor % (beacon.MAX_FRAME_COUNTER + 1),
+                frame_idx,
                 self.callsign,
                 self.profile.mode_index,
             )
             self._chip_buffer = np.concatenate([self._chip_buffer, sf])
-            self._beacon_frame_cursor += len(sf) // beacon.BEACON_CHIPS_PER_FRAME
+            self._chips_emitted += len(sf)
         out = self._chip_buffer[:count].copy()
         self._chip_buffer = self._chip_buffer[count:]
         return out
@@ -1352,6 +1587,10 @@ class HFVideoReceiver:
         self._stats = HFChannelStats(self.profile)
         self._beacon_hist = np.zeros(0, dtype=np.float64)
         self.last_beacon: beacon.AETVBeaconResult | None = None
+        self._lost_gops = 0
+        self._samples_consumed = 0
+        self._last_blind_attempt_end = 0
+        self._pending_advance_adj = 0
 
     def reset(self) -> None:
         self.buffer = np.zeros(0, dtype=np.float64)
@@ -1361,6 +1600,10 @@ class HFVideoReceiver:
         self._stats.reset()
         self._beacon_hist = np.zeros(0, dtype=np.float64)
         self.last_beacon = None
+        self._lost_gops = 0
+        self._samples_consumed = 0
+        self._last_blind_attempt_end = 0
+        self._pending_advance_adj = 0
 
     def _emit_debug(self, event: dict) -> None:
         if self._on_debug is not None:
@@ -1369,8 +1612,21 @@ class HFVideoReceiver:
             except Exception:
                 pass
 
+    def _shift_profile_acc(self, shift_samples: int) -> None:
+        if shift_samples == 0:
+            return
+        acc = self._stats.profile_acc
+        shifted = np.roll(acc, -shift_samples)
+        if shift_samples > 0:
+            shifted[-shift_samples:] = 0.0
+        else:
+            shifted[:-shift_samples] = 0.0
+        self._stats.profile_acc = shifted
+        self._stats.window_shift = 0
+
     def _decode_one_gop(self, seg: np.ndarray, has_lookahead_pilot: bool) -> HFDemodResult:
         prof = self.profile
+        self._pending_advance_adj = 0
         scale = _impulse_robust_scale(seg)
         if scale <= 1e-12:
             raise _CarrierLostError("Silent tracking segment")
@@ -1386,14 +1642,28 @@ class HFVideoReceiver:
             [demod_window(z_cfo, f * prof.frame_samples + prof.ncp, prof, backoff=backoff) / pilot_seq for f in range(n_pilots)],
             dtype=np.complex128,
         )
-        res_cfo = _pilot_residual_cfo_hz(raw_pilots[: prof.frames_per_gop], prof.pilot_interval_s)
-        if abs(res_cfo) > 1e-5:
-            self._cfo_hz += res_cfo
-            z_cfo = freq_correct(z, self._cfo_hz, prof.fs)
-            raw_pilots = np.asarray(
-                [demod_window(z_cfo, f * prof.frame_samples + prof.ncp, prof, backoff=backoff) / pilot_seq for f in range(n_pilots)],
-                dtype=np.complex128,
-            )
+        p_init = raw_pilots[: prof.frames_per_gop]
+        init_pwr = float(np.mean(np.abs(p_init) ** 2))
+        if init_pwr <= 1e-18:
+            raise _CarrierLostError("Zero pilot power")
+        t_coh = float(np.abs(np.mean(p_init[:-1] * np.conj(p_init[1:]))) / init_pwr) if len(p_init) > 1 else 0.0
+        f_coh = float(np.abs(np.mean(p_init[:, :-1] * np.conj(p_init[:, 1:]))) / init_pwr) if p_init.shape[1] > 1 else 0.0
+
+        # Bail out before mutating _cfo_hz or channel stats during a deep fade
+        if max(t_coh, f_coh) < 0.14:
+            raise _CarrierLostError(f"Lost HF carrier (coh {max(t_coh, f_coh):.2f})")
+
+        # Guarded damped CFO update only when temporal pilot coherence is reliable
+        if t_coh >= 0.25:
+            res_cfo = _pilot_residual_cfo_hz(p_init, prof.pilot_interval_s)
+            if abs(res_cfo) > 1e-5:
+                step_cfo = float(np.clip(0.85 * res_cfo, -4.0, 4.0))
+                self._cfo_hz += step_cfo
+                z_cfo = freq_correct(z, self._cfo_hz, prof.fs)
+                raw_pilots = np.asarray(
+                    [demod_window(z_cfo, f * prof.frame_samples + prof.ncp, prof, backoff=backoff) / pilot_seq for f in range(n_pilots)],
+                    dtype=np.complex128,
+                )
 
         p_gop = raw_pilots[: prof.frames_per_gop]
         gop_pwr = float(np.mean(np.abs(p_gop) ** 2))
@@ -1414,6 +1684,20 @@ class HFVideoReceiver:
         snr_db = _estimate_snr_2500_db(p_gop, float(n0[0]), prof)
         if max(t_coh, f_coh) < 0.14 or (snr_db < -6.0 and max(t_coh, f_coh) < 0.20):
             raise _CarrierLostError(f"Lost HF carrier (SNR {snr_db:.1f} dB, coh {max(t_coh, f_coh):.2f})")
+
+        # Continuous sample-clock drift tracking: keep full delay support inside [2, ncp-2]
+        sup = self._stats.support(4.0)
+        if sup is not None and sup[2] >= 3.5:
+            d0, d1, _ = sup
+            raw_adj = 0
+            if d0 < 2 and d1 <= prof.ncp - 2:
+                raw_adj = d0 - prof.demod_backoff
+            elif d1 > prof.ncp - 2 and d0 >= 2:
+                raw_adj = d1 - (prof.ncp - prof.demod_backoff)
+            elif d0 < 2 or d1 > prof.ncp - 2:
+                raw_adj = int(round(0.5 * (d0 + d1) - prof.ncp * 0.5))
+            if abs(raw_adj) >= 2:
+                self._pending_advance_adj = int(np.clip(raw_adj, -10, 10))
 
         g_syms = np.empty((prof.frames_per_gop, prof.syms_per_frame, prof.carriers), dtype=np.complex128)
         for f in range(prof.frames_per_gop):
@@ -1445,6 +1729,17 @@ class HFVideoReceiver:
             fresh_acquisition=fresh,
         )
 
+    def _unlock_reset(self, reason: str) -> None:
+        self._locked = False
+        self._fresh_acq = False
+        self._cfo_hz = 0.0
+        self._lost_gops = 0
+        self._pending_advance_adj = 0
+        self._stats.reset()
+        self._beacon_hist = np.zeros(0, dtype=np.float64)
+        self.last_beacon = None
+        self._emit_debug({"event": "candidate_rejected", "reason": reason})
+
     def feed(self, audio: np.ndarray) -> list[HFDemodResult]:
         chunk = np.asarray(audio, dtype=np.float64).reshape(-1)
         if chunk.size:
@@ -1452,40 +1747,92 @@ class HFVideoReceiver:
         prof = self.profile
         out: list[HFDemodResult] = []
         min_acq = prof.preamble_samples + prof.header_samples + prof.gop_samples
+        blind_min = 6 * prof.fs
+        blind_max = 12 * prof.fs
         # Reserve 1 lookahead symbol+CP for boundary-free demod & next-GOP pilot LMMSE
         la_need = prof.nsym
 
         while True:
             if not self._locked:
-                if len(self.buffer) < min_acq:
-                    break
-                search_lim = min(len(self.buffer), min_acq + prof.fs // 2)
-                try:
-                    acq = acquire_hf(self.buffer[:search_lim], prof)
-                except ValueError:
-                    self._emit_debug({"event": "candidate_rejected"})
-                    if len(self.buffer) > search_lim:
-                        self.buffer = self.buffer[prof.fs // 4 :]
+                # 1. Fast preamble path on the newest buffered window
+                locked_now = False
+                if len(self.buffer) >= min_acq:
+                    pre_win = min(len(self.buffer), min_acq + prof.fs // 2)
+                    pre_start = len(self.buffer) - pre_win
+                    try:
+                        acq = acquire_hf(self.buffer[pre_start:], prof)
+                    except ValueError:
+                        acq = None
+                    if acq is not None and acq.header_score >= 0.25:
+                        payload_start = pre_start + acq.preamble_start + prof.preamble_samples + prof.header_samples
+                        # Lock immediately at payload_start even if the first GOP
+                        # has not completely arrived yet; otherwise subsequent
+                        # chunks would slide pre_start past the preamble.
+                        self._cfo_hz = acq.freq_offset
+                        self._locked = True
+                        self._fresh_acq = True
+                        self._lost_gops = 0
+                        self._pending_advance_adj = 0
+                        self._stats.reset()
+                        self._beacon_hist = np.zeros(0, dtype=np.float64)
+                        self.last_beacon = None
+                        self._emit_debug(
+                            {
+                                "event": "gop_accepted",
+                                "sync_metric": acq.metric,
+                                "header_score": acq.header_score,
+                                "freq_offset": acq.freq_offset,
+                            }
+                        )
+                        self._samples_consumed += payload_start
+                        self.buffer = self.buffer[payload_start:]
+                        locked_now = True
+
+                if locked_now:
+                    continue
+
+                # 2. Blind mid-broadcast fallback once >= 6 s are buffered
+                stream_end = self._samples_consumed + len(self.buffer)
+                if len(self.buffer) >= blind_min and (stream_end - self._last_blind_attempt_end) >= prof.fs // 2:
+                    self._last_blind_attempt_end = stream_end
+                    self._emit_debug({"event": "blind_search_started", "stream_sample": int(stream_end)})
+                    win_len = min(len(self.buffer), blind_max)
+                    win_start = len(self.buffer) - win_len
+                    try:
+                        blind = blind_acquire_hf(self.buffer[win_start:], prof)
+                    except ValueError as exc:
+                        self._emit_debug({"event": "blind_candidate_rejected", "reason": str(exc)})
+                    else:
+                        payload_start = win_start + blind.payload_start
+                        self._cfo_hz = blind.freq_offset
+                        self._locked = True
+                        self._fresh_acq = True
+                        self._lost_gops = 0
+                        self._pending_advance_adj = 0
+                        self._stats.reset()
+                        self._beacon_hist = np.zeros(0, dtype=np.float64)
+                        self.last_beacon = blind.beacon
+                        self._emit_debug(
+                            {
+                                "event": "gop_accepted",
+                                "sync_metric": blind.timing_metric,
+                                "header_score": blind.pilot_score,
+                                "freq_offset": blind.freq_offset,
+                                "blind": True,
+                            }
+                        )
+                        self._samples_consumed += payload_start
+                        self.buffer = self.buffer[payload_start:]
                         continue
-                    break
-                payload_start = acq.preamble_start + prof.preamble_samples + prof.header_samples
-                if len(self.buffer) < payload_start + prof.gop_samples:
-                    break
-                self._cfo_hz = acq.freq_offset
-                self._locked = True
-                self._fresh_acq = True
-                self._stats.reset()
-                self._beacon_hist = np.zeros(0, dtype=np.float64)
-                self.last_beacon = None
-                self._emit_debug(
-                    {
-                        "event": "gop_accepted",
-                        "sync_metric": acq.metric,
-                        "header_score": acq.header_score,
-                        "freq_offset": acq.freq_offset,
-                    }
-                )
-                self.buffer = self.buffer[payload_start:]
+
+                # Retain up to 12 s of history for blind mid-broadcast acquisition
+                if len(self.buffer) > blind_max:
+                    drop = len(self.buffer) - blind_max
+                    self._samples_consumed += drop
+                    self.buffer = self.buffer[drop:]
+                elif len(self.buffer) >= min_acq:
+                    self._emit_debug({"event": "candidate_rejected"})
+                break
             else:
                 if len(self.buffer) < prof.gop_samples + la_need:
                     break
@@ -1493,17 +1840,24 @@ class HFVideoReceiver:
                 try:
                     res = self._decode_one_gop(seg, has_lookahead_pilot=True)
                 except _CarrierLostError as exc:
-                    self._locked = False
-                    self._fresh_acq = False
-                    self._cfo_hz = 0.0
-                    self._stats.reset()
-                    self._beacon_hist = np.zeros(0, dtype=np.float64)
-                    self.last_beacon = None
-                    self._emit_debug({"event": "candidate_rejected", "reason": str(exc)})
+                    self._lost_gops += 1
+                    if self._lost_gops < 3:
+                        # Coast through brief 1-2 GOP QSB fades without losing lock
+                        self._samples_consumed += prof.gop_samples
+                        self.buffer = self.buffer[prof.gop_samples :]
+                        continue
+                    self._unlock_reset(str(exc))
+                    self._samples_consumed += prof.fs // 4
                     self.buffer = self.buffer[prof.fs // 4 :]
                     continue
+                self._lost_gops = 0
                 out.append(res)
-                self.buffer = self.buffer[prof.gop_samples :]
+                adv = max(0, prof.gop_samples + self._pending_advance_adj)
+                if self._pending_advance_adj:
+                    self._shift_profile_acc(self._pending_advance_adj)
+                    self._pending_advance_adj = 0
+                self._samples_consumed += adv
+                self.buffer = self.buffer[adv:]
         return out
 
     def flush(self) -> list[HFDemodResult]:
@@ -1517,10 +1871,13 @@ class HFVideoReceiver:
             except _CarrierLostError:
                 self.reset()
                 return out
+            self._samples_consumed += prof.gop_samples
             self.buffer = self.buffer[prof.gop_samples :]
         self._locked = False
         self._fresh_acq = False
         self._cfo_hz = 0.0
+        self._lost_gops = 0
+        self._pending_advance_adj = 0
         self._stats.reset()
         self._beacon_hist = np.zeros(0, dtype=np.float64)
         self.last_beacon = None
