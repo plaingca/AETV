@@ -67,7 +67,8 @@ def session_for(ort, path, provider):
                 model = graph.SerializeToString()
             del graph
     elif provider == PROVIDERS["cuda"]:
-        ort.preload_dlls()
+        if hasattr(ort, "preload_dlls"):
+            ort.preload_dlls(directory="")
         providers[0] = (provider, {"cudnn_conv_algo_search": "HEURISTIC"})
     if provider != PROVIDERS["cpu"]:
         providers.append(PROVIDERS["cpu"])

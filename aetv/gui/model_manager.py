@@ -184,7 +184,7 @@ class ModelManagerDialog(QDialog):
             self.buttons.addButton(QDialogButtonBox.StandardButton.Close)
             self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
-        self.resize(720, 330)
+        self.resize(720, 360)
 
         if statuses is None:
             self._set_inventory_busy(True)

@@ -22,27 +22,47 @@ REQUIRED_VIDEO_V2_MODELS = ("tx_v2", "rx_denoiser", "vit_decoder", "px_enhancer"
 TFLOW_RX_MODELS = ("tflow_vae_enc", "tflow_ctx", "tflow_unet", "tflow_vae_dec")
 
 
-def is_video_onnx_bundle(path: str | Path | None) -> bool:
-    """Return True when *path* points to an extracted H3 Video ONNX bundle directory."""
-    if not path:
-        return False
-    folder = Path(path).expanduser()
-    if not folder.is_dir():
-        return False
-    manifest_path = folder / "manifest.json"
+def _resolve_bundle(path: str | Path) -> tuple[Path, Path, dict | None, dict[str, str]]:
+    """Resolve a bundle directory or manifest file and return (root, manifest_path, manifest, component_map)."""
+    p = Path(path).expanduser()
+    if p.is_file():
+        root = p.parent
+        manifest_path = p
+    else:
+        root = p
+        manifest_path = root / "manifest.json"
+    manifest = None
     if manifest_path.is_file():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if manifest.get("format") in SUPPORTED_VIDEO_ONNX_FORMATS:
-                return True
-        except (OSError, ValueError, TypeError):
-            pass
-    return all((folder / f"{name}.onnx").is_file() for name in REQUIRED_VIDEO_MODELS) or all(
-        (folder / f"{name}.onnx").is_file() for name in REQUIRED_VIDEO_V2_MODELS
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Unreadable H3 Video ONNX manifest: {manifest_path}") from exc
+    components = dict(manifest.get("components", {})) if isinstance(manifest, dict) else {}
+    all_names = REQUIRED_VIDEO_MODELS + REQUIRED_VIDEO_V2_MODELS + TFLOW_RX_MODELS + ("px_refiner",)
+    comp_map = {name: components.get(name, f"{name}.onnx") for name in all_names}
+    return root, manifest_path, manifest, comp_map
+
+
+def is_video_onnx_bundle(path: str | Path | None) -> bool:
+    """Return True when *path* points to an extracted H3 Video ONNX bundle directory or manifest."""
+    if not path:
+        return False
+    p = Path(path).expanduser()
+    if not p.exists():
+        return False
+    try:
+        root, manifest_path, manifest, comp_map = _resolve_bundle(p)
+    except ValueError:
+        return False
+    if manifest is not None and manifest_path.is_file():
+        if manifest.get("format") in SUPPORTED_VIDEO_ONNX_FORMATS:
+            return True
+    return all((root / comp_map[name]).is_file() for name in REQUIRED_VIDEO_MODELS) or all(
+        (root / comp_map[name]).is_file() for name in REQUIRED_VIDEO_V2_MODELS
     )
 
 
-def _bundle_version_for(folder: Path, manifest: dict | None) -> int:
+def _bundle_version_for(folder: Path, manifest: dict | None, comp_map: dict[str, str] | None = None) -> int:
     if manifest is not None:
         fmt = manifest.get("format")
         if fmt == VIDEO_ONNX_V2_FORMAT:
@@ -52,29 +72,26 @@ def _bundle_version_for(folder: Path, manifest: dict | None) -> int:
         raise ValueError(
             f"Unsupported H3 Video ONNX format {fmt!r}; expected one of {SUPPORTED_VIDEO_ONNX_FORMATS!r}."
         )
-    if all((folder / f"{name}.onnx").is_file() for name in REQUIRED_VIDEO_V2_MODELS):
+    cmap = comp_map or {name: f"{name}.onnx" for name in REQUIRED_VIDEO_V2_MODELS}
+    if all((folder / cmap[name]).is_file() for name in REQUIRED_VIDEO_V2_MODELS):
         return 2
     return 1
 
 
 def check_video_bundle(folder: str | Path, *, verify: bool = False) -> Path:
-    """Validate an extracted H3 Video ONNX model folder and optional file checksums."""
-    root = Path(folder).expanduser()
+    """Validate an extracted H3 Video ONNX model folder or manifest and optional checksums."""
+    p = Path(folder).expanduser()
+    if not p.exists():
+        raise FileNotFoundError(f"H3 Video ONNX model path not found: {p}")
+
+    root, manifest_path, manifest, comp_map = _resolve_bundle(p)
     if not root.is_dir():
         raise FileNotFoundError(f"H3 Video ONNX model folder not found: {root}")
 
-    manifest = None
-    manifest_path = root / "manifest.json"
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"Unreadable H3 Video ONNX manifest: {manifest_path}") from exc
-
-    version = _bundle_version_for(root, manifest)
+    version = _bundle_version_for(root, manifest, comp_map)
     required = REQUIRED_VIDEO_V2_MODELS if version == 2 else REQUIRED_VIDEO_MODELS
     for name in required:
-        model_file = root / f"{name}.onnx"
+        model_file = root / comp_map[name]
         if not model_file.is_file():
             raise FileNotFoundError(f"Missing {model_file.name} in H3 Video ONNX folder: {root}")
 
@@ -83,10 +100,10 @@ def check_video_bundle(folder: str | Path, *, verify: bool = False) -> Path:
         for rel, expected_sha in files.items():
             file = root / rel
             if not file.is_file():
-                raise FileNotFoundError(f"Missing {rel} referenced by manifest.json in {root}")
+                raise FileNotFoundError(f"Missing {rel} referenced by {manifest_path.name} in {root}")
             if verify and expected_sha and _digest(file) != expected_sha:
                 raise ValueError(f"Incorrect checksum for {rel}")
-    return root
+    return manifest_path if p.is_file() else root
 
 
 class OnnxH3VideoCodec:
@@ -101,12 +118,10 @@ class OnnxH3VideoCodec:
     ):
         import onnxruntime as ort
 
-        self.folder = check_video_bundle(folder)
-        manifest = None
-        manifest_path = self.folder / "manifest.json"
-        if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.bundle_version = _bundle_version_for(self.folder, manifest)
+        checked = check_video_bundle(folder)
+        root, _manifest_path, manifest, comp_map = _resolve_bundle(checked)
+        self.folder = root
+        self.bundle_version = _bundle_version_for(self.folder, manifest, comp_map)
         self.provider = select_provider(ort, device)
         self.encode_mode = encode
 
@@ -122,39 +137,39 @@ class OnnxH3VideoCodec:
         self.tflow_vae_dec_session = None
 
         if self.bundle_version == 2:
-            # TX and RX both use tx_v2.onnx (RX reuses it as causal single-frame anchor).
-            self.tx_session = session_for(ort, self.folder / "tx_v2.onnx", self.provider)
+            # TX and RX both use tx_v2 (RX reuses it as causal single-frame anchor).
+            self.tx_session = session_for(ort, self.folder / comp_map["tx_v2"], self.provider)
             if encode in (None, False):
-                self.denoiser_session = session_for(ort, self.folder / "rx_denoiser.onnx", self.provider)
-                self.decoder_session = session_for(ort, self.folder / "vit_decoder.onnx", self.provider)
-                self.px_enhancer_session = session_for(ort, self.folder / "px_enhancer.onnx", self.provider)
-                if all((self.folder / f"{name}.onnx").is_file() for name in TFLOW_RX_MODELS):
-                    self.tflow_vae_enc_session = session_for(ort, self.folder / "tflow_vae_enc.onnx", self.provider)
-                    self.tflow_ctx_session = session_for(ort, self.folder / "tflow_ctx.onnx", self.provider)
-                    self.tflow_unet_session = session_for(ort, self.folder / "tflow_unet.onnx", self.provider)
-                    self.tflow_vae_dec_session = session_for(ort, self.folder / "tflow_vae_dec.onnx", self.provider)
+                self.denoiser_session = session_for(ort, self.folder / comp_map["rx_denoiser"], self.provider)
+                self.decoder_session = session_for(ort, self.folder / comp_map["vit_decoder"], self.provider)
+                self.px_enhancer_session = session_for(ort, self.folder / comp_map["px_enhancer"], self.provider)
+                if all((self.folder / comp_map[name]).is_file() for name in TFLOW_RX_MODELS):
+                    self.tflow_vae_enc_session = session_for(ort, self.folder / comp_map["tflow_vae_enc"], self.provider)
+                    self.tflow_ctx_session = session_for(ort, self.folder / comp_map["tflow_ctx"], self.provider)
+                    self.tflow_unet_session = session_for(ort, self.folder / comp_map["tflow_unet"], self.provider)
+                    self.tflow_vae_dec_session = session_for(ort, self.folder / comp_map["tflow_vae_dec"], self.provider)
         else:
             self.tx_session = (
-                session_for(ort, self.folder / "mobile_tx.onnx", self.provider)
+                session_for(ort, self.folder / comp_map["mobile_tx"], self.provider)
                 if encode in (None, True)
                 else None
             )
             self.denoiser_session = (
-                session_for(ort, self.folder / "rx_denoiser.onnx", self.provider)
+                session_for(ort, self.folder / comp_map["rx_denoiser"], self.provider)
                 if encode in (None, False)
                 else None
             )
             self.anchor_session = (
-                session_for(ort, self.folder / "mobile_anchor.onnx", self.provider)
+                session_for(ort, self.folder / comp_map["mobile_anchor"], self.provider)
                 if encode in (None, False)
                 else None
             )
             self.decoder_session = (
-                session_for(ort, self.folder / "vit_decoder.onnx", self.provider)
+                session_for(ort, self.folder / comp_map["vit_decoder"], self.provider)
                 if encode in (None, False)
                 else None
             )
-            px_refiner_path = self.folder / "px_refiner.onnx"
+            px_refiner_path = self.folder / comp_map["px_refiner"]
             self.refiner_session = (
                 session_for(ort, px_refiner_path, self.provider)
                 if encode in (None, False) and px_refiner_path.is_file()
@@ -181,9 +196,11 @@ class OnnxH3VideoCodec:
             )
         self.reset()
 
-    def reset(self) -> None:
+    def reset_tx_state(self) -> None:
         self._tx_last_frame = None
         self._tx_prev_z1.fill(0.0)
+
+    def reset_rx_state(self) -> None:
         self._rx_prev_z0.fill(0.0)
         self._rx_prev_z1.fill(0.0)
         self._rx_prev_h.fill(0.0)
@@ -191,6 +208,10 @@ class OnnxH3VideoCodec:
         self._rx_has_state.fill(0.0)
         self._rx_prev_rgb_last.fill(0.0)
         self._rx_prev_z_tflow = None
+
+    def reset(self) -> None:
+        self.reset_tx_state()
+        self.reset_rx_state()
 
     def _run_session(self, session, inputs: dict[str, np.ndarray]) -> list[np.ndarray]:
         feed = {}

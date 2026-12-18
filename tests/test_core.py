@@ -166,7 +166,12 @@ def test_aetv_modes_specs():
     assert AETV_MODES["V8"].height == 108
     assert AETV_MODES["V8"].fps == 6.0
     assert AETV_MODES["V8"].geometry.tx_bandpass[1] <= 3000.0
-    assert RELEASE_MODES == ("V8", "V9", "V7", "AC16", "Q250")
+    assert RELEASE_MODES == ("V8", "HF-SC22", "V9", "V7", "AC16", "Q250")
+    assert AETV_MODES["HF-SC22"].width == 192
+    assert AETV_MODES["HF-SC22"].height == 108
+    assert AETV_MODES["HF-SC22"].gop_frames == 4
+    assert AETV_MODES["HF-SC22"].latents_per_gop == 2816
+    assert abs(AETV_MODES["HF-SC22"].fps - (4.0 / 1.2)) < 1e-6
     assert AETV_MODES["Q250"].width == 512
     assert AETV_MODES["Q250"].height == 288
     assert AETV_MODES["Q250"].fps == 16.0

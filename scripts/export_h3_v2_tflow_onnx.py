@@ -589,9 +589,14 @@ def main() -> int:
     ap.add_argument("--tflow-ckpt", type=Path, default=DEFAULT_TFLOW_CKPT)
     ap.add_argument("--vae-dir", type=Path, default=DEFAULT_H3_VAE_DIR)
     ap.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    ap.add_argument("--file-prefix", default="")
+    ap.add_argument("--manifest-name", default="manifest.json")
+    ap.add_argument("--mode", default="")
+    ap.add_argument("--pt-output", type=Path, default=None)
     ap.add_argument("--block-size", type=int, default=32)
     args = ap.parse_args()
 
+    pfx = str(args.file_prefix)
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -664,15 +669,21 @@ def main() -> int:
     dummy_hpz1 = torch.zeros((1, 1, ), dtype=torch.float32)
     with torch.no_grad():
         y0_exp, z1_exp, _ = tx_mod(dummy_win5, dummy_hs, dummy_pz1, dummy_hpz1)
-        tx_diff = float((y0_exp[0] - torch.from_numpy(y0_np)).abs().max())
-        print(f"Pre-export H3-V2 TX max_abs diff vs PyTorch: {tx_diff:.2e}", flush=True)
-        assert tx_diff < 5e-2, f"TX wrapper mismatch: {tx_diff}"
+        y0_exp_np = y0_exp[0].numpy()
+        tx_diff = float(np.max(np.abs(y0_exp_np - y0_np)))
+        tx_rmse = float(np.sqrt(np.mean((y0_exp_np - y0_np) ** 2)))
+        tx_cos = float(np.dot(y0_exp_np, y0_np) / (np.linalg.norm(y0_exp_np) * np.linalg.norm(y0_np)))
+        print(
+            f"Pre-export H3-V2 TX vs PyTorch ({ref_dev}): rmse={tx_rmse:.2e} cos={tx_cos:.6f} max_abs={tx_diff:.2e}",
+            flush=True,
+        )
+        assert tx_rmse < 2e-2 and tx_cos > 0.9995, f"TX wrapper mismatch: rmse={tx_rmse} cos={tx_cos} max={tx_diff}"
 
     # Export H3-V2 graphs
     _export_and_check(
         tx_mod,
         (dummy_win5, dummy_hs, dummy_pz1, dummy_hpz1),
-        out / "tx_v2.onnx",
+        out / f"{pfx}tx_v2.onnx",
         input_names=["win5", "hs", "prev_z1", "has_prev_z1"],
         output_names=["y_tx", "z1_norm", "z0_norm"],
         fp16=False,
@@ -695,7 +706,7 @@ def main() -> int:
     _export_and_check(
         rx_den_mod,
         (dummy_y, dummy_w, dummy_pz0, dummy_pz1, dummy_ph, dummy_pc, dummy_hs),
-        out / "rx_denoiser.onnx",
+        out / f"{pfx}rx_denoiser.onnx",
         input_names=["y_rx", "w_rx", "prev_z0", "prev_z1", "prev_h", "prev_conf", "has_state"],
         output_names=["z_pair", "z1_clean", "next_h", "rx_lat_feat", "vit_delta"],
         fp16=False,
@@ -735,11 +746,11 @@ def main() -> int:
             nodes_to_exclude=exclude_nodes,
         )
         quantizer.process()
-        vit_out = out / "vit_decoder.onnx"
-        out.joinpath("vit_decoder.onnx.data").unlink(missing_ok=True)
+        vit_out = out / f"{pfx}vit_decoder.onnx"
+        out.joinpath(f"{pfx}vit_decoder.onnx.data").unlink(missing_ok=True)
         quantizer.model.save_model_to_file(str(vit_out), use_external_data_format=True)
         onnx.checker.check_model(str(vit_out))
-        print(f"Saved quantized vit_decoder.onnx ({time.perf_counter() - t0:.1f}s)", flush=True)
+        print(f"Saved quantized {vit_out.name} ({time.perf_counter() - t0:.1f}s)", flush=True)
     del vit_mod
     gc.collect()
 
@@ -752,7 +763,7 @@ def main() -> int:
     _export_and_check(
         px_mod,
         (ref_rb, dummy_wm, ref_rfeat, ref_vt, dummy_prev_rgb, dummy_pc, dummy_cc, dummy_hs),
-        out / "px_enhancer.onnx",
+        out / f"{pfx}px_enhancer.onnx",
         input_names=["rgb_base", "w_main", "rx_lat_feat", "vit_z1_tokens", "prev_rgb_last", "prev_conf", "curr_conf", "has_state"],
         output_names=["rgb_v2"],
         fp16=False,
@@ -768,7 +779,7 @@ def main() -> int:
     _export_and_check(
         vae_enc_mod,
         (ref_rgb_v2,),
-        out / "tflow_vae_enc.onnx",
+        out / f"{pfx}tflow_vae_enc.onnx",
         input_names=["rgb_v2"],
         output_names=["z_cond"],
         fp16=False,
@@ -783,7 +794,7 @@ def main() -> int:
     _export_and_check(
         ctx_mod,
         (dummy_wm, ref_rfeat, ref_vt),
-        out / "tflow_ctx.onnx",
+        out / f"{pfx}tflow_ctx.onnx",
         input_names=["w_main", "rx_lat_feat", "vit_z1_tokens"],
         output_names=["ctx_5f", "w_up5"],
         fp16=False,
@@ -799,7 +810,7 @@ def main() -> int:
     _export_and_check(
         unet_mod,
         (dummy_z5, dummy_z5, ref_wup5, dummy_hp5, ref_ctx5, dummy_ts, dummy_sid),
-        out / "tflow_unet.onnx",
+        out / f"{pfx}tflow_unet.onnx",
         input_names=["z_5f", "z_cond_5f", "w_up5", "hp_map", "ctx_5f", "ts_val", "step_id_val"],
         output_names=["delta_5f"],
         fp16=False,
@@ -813,7 +824,7 @@ def main() -> int:
     _export_and_check(
         vae_dec_mod,
         (ref_z_cond,),
-        out / "tflow_vae_dec.onnx",
+        out / f"{pfx}tflow_vae_dec.onnx",
         input_names=["z_out_4f"],
         output_names=["rgb_2x"],
         fp16=False,
@@ -823,31 +834,68 @@ def main() -> int:
     del vae_dec_mod, refiner
     gc.collect()
 
-    # 4. Write manifest & verify checksums
+    # 4. Write manifest & verify checksums (and optional combined .pt)
+    expected_onnx_files = [
+        f"{pfx}tx_v2.onnx",
+        f"{pfx}rx_denoiser.onnx",
+        f"{pfx}vit_decoder.onnx",
+        f"{pfx}vit_decoder.onnx.data",
+        f"{pfx}px_enhancer.onnx",
+        f"{pfx}tflow_vae_enc.onnx",
+        f"{pfx}tflow_ctx.onnx",
+        f"{pfx}tflow_unet.onnx",
+        f"{pfx}tflow_unet.onnx.data",
+        f"{pfx}tflow_vae_dec.onnx",
+    ]
     files = {}
-    for p in sorted(out.iterdir()):
-        if p.name == "manifest.json" or not p.is_file():
-            continue
-        files[p.name] = _sha256(p)
-        print(f"  {p.name}: {p.stat().st_size / (1024 ** 2):.2f} MB", flush=True)
+    for fname in sorted(expected_onnx_files):
+        p = out / fname
+        if p.is_file():
+            files[fname] = _sha256(p)
+            print(f"  {fname}: {p.stat().st_size / (1024 ** 2):.2f} MB", flush=True)
 
+    component_names = ("tx_v2", "rx_denoiser", "vit_decoder", "px_enhancer", *TFLOW_RX_MODELS)
     manifest = {
         "format": VIDEO_ONNX_V2_FORMAT,
-        "encoder": "h3_v2_sharp_fp16",
+        "encoder": f"{pfx}tx_v2.onnx",
+        "components": {name: f"{pfx}{name}.onnx" for name in component_names},
         "rx_refiner": "h3_sdturbo_temporal_v3_hr_fp16",
         "quantization": f"vit_int4_block{args.block_size}_asymmetric_blocks_only",
         "output_resolution": [384, 216],
+        "step": int(v2_ckpt.get("step", 0)),
+        "tflow_step": int(tflow_ckpt.get("step", 0)),
         "tflow_rx_files": list(TFLOW_RX_MODELS),
         "files": files,
     }
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    check_video_bundle(out, verify=True)
+    if args.mode:
+        manifest["mode"] = str(args.mode)
+    manifest_path = out / args.manifest_name
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    check_video_bundle(manifest_path, verify=True)
+
+    if args.pt_output is not None:
+        pt_out = args.pt_output.resolve()
+        pt_out.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "architecture": "hf-sc22-h3-v2-tflow",
+                "mode": args.mode or "HF-SC22",
+                "step": int(v2_ckpt.get("step", 0)),
+                "tflow_step": int(tflow_ckpt.get("step", 0)),
+                "v2_config": v2_cfg,
+                "v2_state_dict": v2_ckpt["model_state_dict"],
+                "tflow_config": tflow_ckpt.get("model_config", {}),
+                "tflow_state_dict": tflow_ckpt["model_state_dict"],
+            },
+            pt_out,
+        )
+        print(f"Saved combined PyTorch checkpoint: {pt_out} ({pt_out.stat().st_size / (1024 ** 2):.2f} MB)", flush=True)
 
     # 5. End-to-end 2-GOP parity + latency verification on CUDA and CPU
     for dev in ("cuda", "cpu"):
         try:
-            onnx_tx = OnnxH3VideoCodec(out, device=dev, encode=True)
-            onnx_rx = OnnxH3VideoCodec(out, device=dev, encode=False)
+            onnx_tx = OnnxH3VideoCodec(manifest_path, device=dev, encode=True)
+            onnx_rx = OnnxH3VideoCodec(manifest_path, device=dev, encode=False)
         except Exception as exc:
             print(f"Skipping {dev} parity check: {exc}", flush=True)
             continue

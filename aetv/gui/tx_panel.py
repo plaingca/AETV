@@ -188,7 +188,7 @@ class TransmitPanel(QWidget):
         self.mode.setCurrentIndex(max(0, self.mode.findData(selected)))
         self.mode.blockSignals(previous)
         self.gops.setValue(settings.gops)
-        self.gops.setSuffix(" GOP" if settings.mode == "Q250" else " s")
+        self.gops.setSuffix(" GOP" if settings.mode in {"Q250", "HF-SC22"} else " s")
         level = max(0.05, min(1.0, settings.tx_level))
         self.level_db.setValue(20.0 * math.log10(level))
         profile = settings.tx_channel_profile
@@ -1015,7 +1015,7 @@ class TransmitPanel(QWidget):
         base_mode = (selected or self.station.settings.mode).removesuffix("_AV")
         self.station.settings.waveform_mode = _AV_WAVEFORMS.get(selected, "video")
         if hasattr(self, "gops"):
-            self.gops.setSuffix(" GOP" if base_mode == "Q250" else " s")
+            self.gops.setSuffix(" GOP" if base_mode in {"Q250", "HF-SC22"} else " s")
             self._sync_stream_length()
         if hasattr(self, "_sync_av_controls"):
             self._sync_av_controls()

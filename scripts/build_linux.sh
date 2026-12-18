@@ -78,7 +78,7 @@ if [[ "$runtime" == gpu ]]; then
   common+=(--collect-all nvidia.cuda_runtime --collect-all nvidia.cublas --collect-all nvidia.cudnn)
 fi
 for model in "$runtime_models"/*; do
-  [[ "${model##*/}" == quadrf-h3-250k.* ]] && continue
+  [[ "${model##*/}" == quadrf-h3-250k.* || "${model##*/}" == hf-sc22.* ]] && continue
   common+=(--add-data "$model:models")
 done
 

@@ -707,6 +707,7 @@ class MainWindow(QMainWindow):
             "About AETV",
             "AETV — Autoencoder Television\n"
             "Live video built for challenging amateur-radio links.\n\n"
+            "HF-SC22: 384×216 @ 3.33 fps (2.25 kHz SSB).\n"
             "Standard channel: 192×108 @ 6 fps.\n"
             "Wide 8 kHz: 256×144 @ 12 fps.\n"
             "Identify every transmission. This software does not replace "

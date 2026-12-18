@@ -240,7 +240,18 @@ BAND_Q250_GEOM = AETVBandGeometry(
     fs=256000,
 )
 
-BANDS = {"N": BAND_N, "W": BAND_W, "M": BAND_M, "U": BAND_U, "A": BAND_A, "Q250": BAND_Q250_GEOM}
+# HF-SC22 is the HF SC-FDE H3-V2 Sharp + TFlow-RX HR waveform (45 carriers,
+# 400-2600 Hz, 2.25 kHz OBW, 100 ms pilot cadence, 1.2 s GOP = 3.33 fps).
+BAND_HF_SC22 = AETVBandGeometry(
+    name="HF-SC22", carriers=45, carrier0_hz=400, fcenter_hz=1600,
+    beacon_carrier=-1, latent_carriers=45,
+    latents_per_frame=2816 // 4, latents_per_gop=2816,
+    tx_bandpass=(300.0, 2700.0),
+    pilot_quadrants=(),
+    fs=FS,
+)
+
+BANDS = {"N": BAND_N, "W": BAND_W, "M": BAND_M, "U": BAND_U, "A": BAND_A, "Q250": BAND_Q250_GEOM, "HF-SC22": BAND_HF_SC22}
 
 
 
@@ -407,11 +418,18 @@ AETV_MODES["Q250"] = AETVModeSpec(
     description="H3 video: 512x288 @ 16 fps, 192 kHz video bandwidth",
 )
 
+AETV_MODES["HF-SC22"] = AETVModeSpec(
+    name="HF-SC22", index=10, band="HF-SC22", width=192, height=108, fps=4.0 / 1.2,
+    gop_frames=4, latents_per_gop=2816, causal=True,
+    description="HF SC-FDE H3-V2: 384x216 RX (192x108 TX) @ 3.33 fps, 2.25 kHz SSB",
+)
+
 # Modes with pinned, checksum-verified release checkpoints. Historical modes
 # remain decodable at the protocol layer, but are intentionally hidden from the
 # release GUI until they have validated weights of their own.
-RELEASE_MODES: tuple[str, ...] = ("V8", "V9", "V7", "AC16", "Q250")
+RELEASE_MODES: tuple[str, ...] = ("V8", "HF-SC22", "V9", "V7", "AC16", "Q250")
 RELEASE_MODE_LABELS = {
+    "HF-SC22": "HF-SC22 · 2.25 kHz SSB — 384×216 @ 3.33 fps",
     "AC16": "AC16 · 16 kHz — 256×144 @ 10 fps",
     "V8": "Standard channel — 192×108 @ 6 fps",
     "V9": "Wide 4 kHz — 192×108 @ 6 fps",

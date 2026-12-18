@@ -49,6 +49,7 @@ from .config import AETV_MODES, AETVModeSpec
 from .kiwi import KiwiCapture
 from .flex import FlexVitaSession
 from .hfchannel import CHANNEL_PROFILES, StreamingChannelEmulator
+from .hf_video import HFVideoReceiver, modulate_hf_video_chunks
 from .modem import (
     StreamingDemodulator,
     modulate_continuous_chunks,
@@ -487,6 +488,9 @@ class TxEngine:
             codec.mode,
         )
         latents: list[np.ndarray] = []
+        if hasattr(codec, "reset_tx_state"):
+            with self.station.codec_lock:
+                codec.reset_tx_state()
         for index in range(count):
             start = index * codec.mode.gop_frames
             with self.station.codec_lock:
@@ -529,7 +533,7 @@ class TxEngine:
                     raise ValueError("Continuous transmission needs a Q250 webcam or screen source")
                 n_gops = None
                 self.gop_timings = deque(maxlen=300)
-            if codec.mode.name == "Q250":
+            if codec.mode.name in {"Q250", "HF-SC22"} and hasattr(codec, "reset_tx_state"):
                 with self.station.codec_lock:
                     codec.reset_tx_state()
             if isinstance(source, PreparedClip):
@@ -615,12 +619,20 @@ class TxEngine:
                         n_gops = (n_gops + 3) // 4 * 4
                 return self._q250_send(encoded_gops, n_gops)
 
-            chunks = modulate_continuous_chunks(
-                encoded_gops,
-                mode_name=codec.mode.name,
-                callsign=settings.callsign,
-                total_gops=n_gops,
-            )
+            if codec.mode.name == "HF-SC22":
+                chunks = modulate_hf_video_chunks(
+                    encoded_gops,
+                    profile="HF-SC22",
+                    callsign=settings.callsign,
+                    total_gops=n_gops,
+                )
+            else:
+                chunks = modulate_continuous_chunks(
+                    encoded_gops,
+                    mode_name=codec.mode.name,
+                    callsign=settings.callsign,
+                    total_gops=n_gops,
+                )
             if settings.waveform_mode == "analog_av":
                 if isinstance(source, PreparedClip):
                     clip_audio = read_video_audio(
@@ -650,6 +662,7 @@ class TxEngine:
                 tx_recorder = _PcmWaveRecorder(
                     tx_prefix.with_suffix(".tx.wav"), transmit_rate
                 )
+                gop_seconds = codec.mode.gop_frames / codec.mode.fps
                 tx_metadata = {
                     "started_at": time.time(),
                     "source": source.path if isinstance(source, PreparedClip) else str(source),
@@ -657,9 +670,9 @@ class TxEngine:
                     "callsign": settings.callsign,
                     "sample_rate": transmit_rate,
                     "requested_gops": n_gops,
-                    "framing": "continuous",
-                    "payload_gop_seconds": 1.0,
-                    "expected_waveform_seconds": n_gops + (
+                    "framing": "hf-scfde" if codec.mode.name == "HF-SC22" else "continuous",
+                    "payload_gop_seconds": gop_seconds,
+                    "expected_waveform_seconds": n_gops * gop_seconds + (
                         1.65 if settings.waveform_mode == "analog_av" else 0.65
                     ),
                     "tx_level": settings.tx_level,
@@ -703,9 +716,10 @@ class TxEngine:
                     channel_profile, tx_recorder,
                 )
             if settings.tx_backend in {"pluto", "hackrf"}:
+                gop_seconds = codec.mode.gop_frames / codec.mode.fps
                 return self._sdr_send(
                     leveled_chunks(), transmit_rate,
-                    max_seconds=n_gops + (1.65 if settings.waveform_mode == "analog_av" else 0.65),
+                    max_seconds=n_gops * gop_seconds + (1.65 if settings.waveform_mode == "analog_av" else 0.65),
                 )
             return self._keyed_send_stream(leveled_chunks(), transmit_rate, n_gops)
         except Exception as error:
@@ -986,11 +1000,17 @@ class TxEngine:
         profile = CHANNEL_PROFILES[profile_key]
         self._set(TxPhase.SENDING, 0.0, f"streaming {profile.label} into receiver")
         channel = StreamingChannelEmulator(profile, fs=fs)
-        demodulator = StreamingDemodulator(
-            codec.mode.band,
-            continuous=True,
-            mode_name=codec.mode.name,
-        )
+        if hasattr(codec, "reset_rx_state"):
+            with self.station.codec_lock:
+                codec.reset_rx_state()
+        if codec.mode.name == "HF-SC22":
+            demodulator = HFVideoReceiver("HF-SC22")
+        else:
+            demodulator = StreamingDemodulator(
+                codec.mode.band,
+                continuous=True,
+                mode_name=codec.mode.name,
+            )
         decoded_count = 0
         transmitted_chunks = 0
         block_samples = max(1, fs // 10)
@@ -1097,6 +1117,19 @@ class TxEngine:
                     for (decoded, result), voice in av_program.ready():
                         publish(decoded, result, voice)
                     drain_playout()
+        if hasattr(demodulator, "flush"):
+            for result in demodulator.flush():
+                for latents, weights in zip(result.gops_latents, result.gops_weights):
+                    with self.station.codec_lock:
+                        decoded = codec.decode_gop(latents, weights)
+                    if av_program is not None:
+                        av_program.add(result, (decoded, result))
+                    else:
+                        publish(decoded, result)
+            if av_program is not None:
+                for (decoded, result), voice in av_program.ready():
+                    publish(decoded, result, voice)
+                drain_playout()
         if transmitted_chunks == 0:
             raise SyncError("modulator produced no loopback audio")
         if decoded_count == 0:
@@ -1760,6 +1793,9 @@ class RxEngine:
                 self.station.log(
                     f"RX {settings.rx_source} audio debug: {self._soundcard_recorder.path}"
                 )
+        if hasattr(codec, "reset_rx_state"):
+            with self.station.codec_lock:
+                codec.reset_rx_state()
         self._stream_decoder = self._new_demodulator(codec.mode)
         self._source_discontinuity.clear()
         self._read_cursor = 0
@@ -2103,7 +2139,9 @@ class RxEngine:
             self.state.message = message
             self._on_state(self.state)
 
-    def _new_demodulator(self, mode: AETVModeSpec) -> StreamingDemodulator:
+    def _new_demodulator(self, mode: AETVModeSpec) -> StreamingDemodulator | HFVideoReceiver:
+        if mode.name == "HF-SC22":
+            return HFVideoReceiver("HF-SC22", on_debug=self._record_modem_debug)
         return StreamingDemodulator(
             mode.band,
             on_debug=self._record_modem_debug,
@@ -2133,6 +2171,9 @@ class RxEngine:
             if self._source_discontinuity.is_set():
                 self.health["source_discontinuities"] += 1
                 self._source_discontinuity.clear()
+                if hasattr(codec, "reset_rx_state"):
+                    with self.station.codec_lock:
+                        codec.reset_rx_state()
                 self._stream_decoder = self._new_demodulator(codec.mode)
                 if self._av_program is not None:
                     self._av_program = ProgramAudio(codec.mode.name)
@@ -2157,6 +2198,9 @@ class RxEngine:
                 self.health["ring_overruns"] += 1
                 self._record_modem_debug({"event": "ring_overrun", "time": time.time(),
                                           "count": self.health["ring_overruns"]})
+                if hasattr(codec, "reset_rx_state"):
+                    with self.station.codec_lock:
+                        codec.reset_rx_state()
                 self._stream_decoder = self._new_demodulator(codec.mode)
                 if self._av_program is not None:
                     self._av_program = ProgramAudio(codec.mode.name)
@@ -2215,6 +2259,8 @@ class RxEngine:
                 for (result, latents, weights), audio_gop in zip(received, received_audio):
                     decode_started = time.perf_counter()
                     with self.station.codec_lock:
+                        if getattr(result, "fresh_acquisition", False) and hasattr(codec, "reset_rx_state"):
+                            codec.reset_rx_state()
                         decoded = codec.decode_gop(latents, weights)
                     decode_s = time.perf_counter() - decode_started
                     self.health["decode_max_ms"] = max(self.health["decode_max_ms"], 1000*decode_s)

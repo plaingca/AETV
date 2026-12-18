@@ -1,0 +1,340 @@
+"""Comprehensive unit & equivalence tests for HF-SC22 and HF-SC24 video waveforms."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from scipy import signal
+import torch
+
+from aetv import hf_channel_sim, hf_video
+
+
+def _payload_slice(wave: np.ndarray, profile: hf_video.HFVideoProfile, lead_s: float = 0.1) -> np.ndarray:
+    p0 = int(round(lead_s * profile.fs)) + profile.preamble_samples + profile.header_samples
+    p1 = len(wave) - int(round(lead_s * profile.fs))
+    return wave[p0:p1].astype(np.float64)
+
+
+@pytest.mark.parametrize("profile_name", ["HF-SC22", "HF-SC24"])
+def test_pilot_data_power_parity_and_papr_obw(profile_name: str):
+    prof = hf_video.get_profile(profile_name)
+    rng = np.random.default_rng(123)
+    gops = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(6)]
+    bchips = np.ones(prof.beacon_chips_per_gop, dtype=np.float64)
+
+    # 1. Pilot vs unclipped data symbol RMS parity
+    syms = hf_video.pack_hf_gop_symbols(gops[0], bchips, prof)
+    pilot_rms = float(np.sqrt(np.mean(np.abs(syms[0 :: prof.syms_per_frame]) ** 2)))
+    data_idx = [i for i in range(prof.total_syms_per_gop) if i % prof.syms_per_frame != 0]
+    data_rms = float(np.sqrt(np.mean(np.abs(syms[data_idx]) ** 2)))
+    diff_db = 20.0 * np.log10(data_rms / pilot_rms)
+    assert abs(diff_db) <= 0.20, f"Pilot-data RMS mismatch {diff_db:.3f} dB"
+
+    # 2. Full active-stream (preamble + header + payload) 99.95% PAPR <= 5.65 dB and OOB < -45 dBc
+    tx = hf_video.modulate_hf_gops(gops, prof, callsign="VA7TEST")
+    lead = int(round(0.1 * prof.fs))
+    active = tx[lead : len(tx) - lead].astype(np.float64)
+    env_all = np.abs(signal.hilbert(active))
+    env_rms_all = float(np.sqrt(np.mean(env_all ** 2)))
+    papr9995_db = 20.0 * np.log10(float(np.percentile(env_all, 99.95)) / env_rms_all)
+    assert papr9995_db <= 5.65, f"{profile_name} active PAPR99.95 = {papr9995_db:.2f} dB too high"
+
+    pay = _payload_slice(tx, prof)
+
+    # Spectral ACLR outside 200..2900 Hz (adjacent-channel emission check for 100W SSB)
+    freqs, psd = signal.welch(pay, fs=prof.fs, nperseg=1024)
+    inband = float(np.mean(psd[(freqs >= prof.carrier0_hz) & (freqs <= prof.carrier0_hz + (prof.carriers - 1) * prof.rs)]))
+    oob_mask = ((freqs >= 30.0) & (freqs < 200.0)) | (freqs > 2900.0)
+    oob = float(np.max(psd[oob_mask]))
+    oob_dbc = 10.0 * np.log10(max(oob, 1e-18) / max(inband, 1e-18))
+    assert oob_dbc < -45.0, f"{profile_name} OOB = {oob_dbc:.1f} dBc >= -45 dBc"
+
+
+@pytest.mark.parametrize("profile_name", ["HF-SC22", "HF-SC24"])
+def test_clean_loopback_and_streaming_parity(profile_name: str):
+    prof = hf_video.get_profile(profile_name)
+    rng = np.random.default_rng(77)
+    gops = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(6)]
+    sig_p = float(np.mean([np.mean(g ** 2) for g in gops]))
+
+    tx_batch = hf_video.modulate_hf_gops(gops, prof, callsign="VA7HF")
+    res_b = hf_video.demodulate_hf_gops(tx_batch, prof)
+    assert len(res_b.gops_latents) == 6
+    assert res_b.callsign == "VA7HF"
+    err_b = float(np.mean([np.mean((gops[i] - res_b.gops_latents[i] * res_b.gops_weights[i]) ** 2) for i in range(6)]))
+    snr_b = 10.0 * np.log10(sig_p / err_b)
+    w_mean = float(np.mean([np.mean(w) for w in res_b.gops_weights]))
+    assert snr_b >= 16.5, f"{profile_name} clean batch SNR {snr_b:.2f} dB too low"
+    assert w_mean >= 0.98
+
+    # Streaming TX -> Streaming RX
+    stx = hf_video.HFVideoTransmitter(prof, callsign="VA7HF")
+    chunks = [stx.gop(g) for g in gops] + [stx.finish()]
+    srx = hf_video.HFVideoReceiver(prof)
+    out = []
+    for ch in chunks:
+        out.extend(srx.feed(ch))
+    out.extend(srx.flush())
+    assert len(out) == 6
+    assert out[-1].callsign == "VA7HF"
+    err_s = float(np.mean([np.mean((gops[i] - out[i].gops_latents[0] * out[i].gops_weights[0]) ** 2) for i in range(6)]))
+    snr_s = 10.0 * np.log10(sig_p / err_s)
+    assert abs(snr_b - snr_s) <= 0.30, f"Batch {snr_b:.2f} vs stream {snr_s:.2f}"
+
+
+def test_delay_orthogonal_snr_accuracy_on_fading():
+    prof = hf_video.get_profile("HF-SC22")
+    rng = np.random.default_rng(99)
+    gops = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(5)]
+    tx = hf_video.modulate_hf_gops(gops, prof, callsign="VA7HF")
+
+    # Even under severe MPD 12 dB (2 Hz Doppler, 4 ms delay), pilot SNR must track ~12 dB within +-2.0 dB
+    for key, target_snr in [("awgn12", 12.0), ("awgn6", 6.0), ("mpp12", 12.0), ("mpd12", 12.0)]:
+        rx = hf_channel_sim.apply_hf_channel(tx, key, seed=17)
+        res = hf_video.demodulate_hf_gops(rx, prof)
+        assert abs(res.snr_db - target_snr) <= 2.2, f"{key}: est SNR={res.snr_db:.2f} vs true={target_snr}"
+        # Weighted posterior (y * w) must beat or match unweighted under noise
+        sig_p = float(np.mean([np.mean(g ** 2) for g in gops]))
+        mmse_err = float(np.mean([np.mean((gops[i] - res.gops_latents[i] * res.gops_weights[i]) ** 2) for i in range(5)]))
+        raw_err = float(np.mean([np.mean((gops[i] - res.gops_latents[i]) ** 2) for i in range(5)]))
+        assert mmse_err <= raw_err + 1e-4, f"{key}: MMSE weighting degraded MSE"
+        assert 10.0 * np.log10(sig_p / mmse_err) > 1.5
+
+
+def test_sync_robustness_cfo_qrn_timing_weak_signal():
+    prof = hf_video.get_profile("HF-SC22")
+    rng = np.random.default_rng(2026)
+    gops = [rng.normal(0.0, 1.0, size=hf_video.H3_LATENTS).astype(np.float32) for _ in range(3)]
+    tx = hf_video.modulate_hf_gops(gops, prof, callsign="VA7TEST")
+
+    # 1. +-120 Hz CFO + random sample shift + SSB filter under MPP 12 dB
+    for cfo in (-120.0, 75.0, 120.0):
+        shifted = np.concatenate([np.zeros(237, dtype=np.float32), tx])
+        rx = hf_channel_sim.apply_hf_channel(shifted, "mpp12", seed=31, cfo_hz=cfo)
+        res = hf_video.demodulate_hf_gops(rx, prof)
+        assert len(res.gops_latents) == 3
+        assert abs(res.freq_offset_hz - cfo) <= 3.0, f"CFO {cfo} recovered {res.freq_offset_hz}"
+
+    # 2. QRN impulse spike (10x peak amplitude burst) + AWGN 0 dB & MPP 3 dB
+    for key in ("awgn0", "mpp3"):
+        cfg = hf_channel_sim.HF_EVAL_PROFILES[key]
+        qrn_cfg = hf_channel_sim.HFChannelEvalProfile(
+            key=f"{key}_qrn",
+            label=key,
+            snr_db=cfg.snr_db,
+            doppler_hz=cfg.doppler_hz,
+            delay_ms=cfg.delay_ms,
+            ssb_rx_filter=True,
+            qrn_prob=0.002,
+            qrn_amp=10.0,
+        )
+        rx = hf_channel_sim.apply_hf_channel(tx, qrn_cfg, seed=55)
+        res = hf_video.demodulate_hf_gops(rx, prof)
+        assert len(res.gops_latents) == 3, f"Failed acquisition on {key} with QRN"
+
+
+def test_pytorch_differentiable_channel_equivalence_and_grad():
+    prof = hf_video.get_profile("HF-SC22")
+    rng = np.random.default_rng(314)
+    y_np = rng.normal(0.0, 1.0, size=(2, hf_video.H3_LATENTS)).astype(np.float32)
+
+    ch = hf_channel_sim.DifferentiableHFVideoChannel("HF-SC22").eval()
+    device = torch.device("cpu")
+
+    # 1. Gradient check through full TX CFR -> fading -> RX SSB -> LMMSE -> SC-FDE -> MRC unpacker
+    y_t = torch.from_numpy(y_np).to(device).requires_grad_(True)
+    y_rx, w_rx = ch(y_t, forced_regime="mpp")
+    loss = (y_rx * w_rx - y_t).square().mean()
+    loss.backward()
+    assert y_t.grad is not None
+    assert torch.all(torch.isfinite(y_t.grad))
+    assert float(y_t.grad.abs().mean().item()) > 1e-5
+
+    # 2. Exact numerical equivalence: NumPy modulator/demodulator vs PyTorch channel
+    # Run identical single-GOP (wrapped with 1 guard + 1 lookahead symbol matching channel framing)
+    bchips = (rng.integers(0, 2, size=prof.beacon_chips_per_gop) * 2 - 1).astype(np.float64)
+    b_t = torch.from_numpy(bchips[None, :]).float()
+
+    # Modulate exact guard + GOP + lookahead in NumPy
+    syms_gop = hf_video.pack_hf_gop_symbols(y_np[0], bchips, prof)
+    pilot = hf_video.zc_pilot(prof.carriers).astype(np.complex128)
+    guard = np.zeros((1, prof.carriers), dtype=np.complex128)
+    guard[0] = pilot
+    la = pilot[None, :]
+    all_syms = np.concatenate([guard, syms_gop, la], axis=0)
+    raw_np = hf_video.modulate_symbols(all_syms, prof)
+    mask_np = np.concatenate([np.zeros(prof.nsym), hf_video._smooth_data_mask_for_gop(prof), np.zeros(prof.nsym)])
+    tx_np = hf_video._apply_batch_cfr(raw_np, mask_np, prof).astype(np.float64)
+
+    # Identical Clean loopback (without RX SSB filter so clean TX/RX matches sample-for-sample)
+    with torch.no_grad():
+        y_clean_pt, w_clean_pt = ch(
+            torch.from_numpy(y_np[:1]),
+            forced_regime="clean",
+            external_beacon=b_t,
+            disable_rx_ssb_filter=True,
+            disable_cfo=True,
+        )
+    # NumPy RX on exact tx_np starting at gop_start = prof.nsym
+    z_np = hf_video.to_baseband(tx_np, prof)
+    nf, spf, nc = prof.frames_per_gop, prof.syms_per_frame, prof.carriers
+    rx_syms_np = np.asarray(
+        [hf_video.demod_window(z_np, prof.nsym + i * prof.nsym + prof.ncp, prof) for i in range(nf * spf + 1)]
+    )
+    pilots_np = rx_syms_np[np.r_[np.arange(nf) * spf, nf * spf]] / pilot[None, :]
+    stats_np = hf_video.HFChannelStats(prof)
+    stats_np.update_profile(pilots_np)
+    h_np, n0_np = hf_video.estimate_hf_gop_channels(pilots_np, 1, stats_np)
+    y_clean_np, w_clean_np, _ = hf_video._equalize_gop_scfde(
+        rx_syms_np[: nf * spf].reshape(nf, spf, nc), h_np[0], float(n0_np[0]), prof
+    )
+    snr_np = 10.0 * np.log10(np.mean(y_np[0] ** 2) / np.mean((y_np[0] - y_clean_np * w_clean_np) ** 2))
+    snr_pt = 10.0 * np.log10(np.mean(y_np[0] ** 2) / np.mean((y_np[0] - y_clean_pt[0].numpy() * w_clean_pt[0].numpy()) ** 2))
+    assert abs(snr_np - snr_pt) <= 0.15, f"Clean equivalence mismatch: NumPy={snr_np:.3f}, PyTorch={snr_pt:.3f}"
+
+    # Identical Faded + Noisy loopback (same fading taps & AWGN)
+    g1_np = hf_channel_sim.gaussian_watterson_taps(len(tx_np), 1.0, np.random.default_rng(11), prof.fs)
+    g2_np = hf_channel_sim.gaussian_watterson_taps(len(tx_np), 1.0, np.random.default_rng(22), prof.fs)
+    delay_ms = 2.0
+    z_tx = signal.hilbert(tx_np)
+    z_del = hf_channel_sim.fractional_delay_analytic(z_tx, delay_ms, prof.fs)
+    faded_np = np.real((g1_np * z_tx + g2_np * z_del) / np.sqrt(2.0))
+    noise_np = np.random.default_rng(33).normal(0.0, 0.25, size=len(tx_np))
+    rx_faded_np = faded_np + noise_np
+
+    with torch.no_grad():
+        y_f_pt, w_f_pt = ch(
+            torch.from_numpy(y_np[:1]),
+            forced_regime="mpp",
+            external_beacon=b_t,
+            external_g1=torch.from_numpy(g1_np[None, :].astype(np.complex64)),
+            external_g2=torch.from_numpy(g2_np[None, :].astype(np.complex64)),
+            external_delay_ms=torch.tensor([delay_ms], dtype=torch.float32),
+            external_noise=torch.from_numpy(noise_np[None, :].astype(np.float32)),
+            disable_rx_ssb_filter=True,
+            disable_cfo=True,
+        )
+
+    zf = hf_video.to_baseband(rx_faded_np, prof)
+    rx_f_syms = np.asarray(
+        [hf_video.demod_window(zf, prof.nsym + i * prof.nsym + prof.ncp, prof) for i in range(nf * spf + 1)]
+    )
+    pf = rx_f_syms[np.r_[np.arange(nf) * spf, nf * spf]] / pilot[None, :]
+    sf = hf_video.HFChannelStats(prof)
+    sf.update_profile(pf)
+    hf_np, n0f_np = hf_video.estimate_hf_gop_channels(pf, 1, sf)
+    y_f_np, w_f_np, _ = hf_video._equalize_gop_scfde(
+        rx_f_syms[: nf * spf].reshape(nf, spf, nc), hf_np[0], float(n0f_np[0]), prof
+    )
+    snr_f_np = 10.0 * np.log10(np.mean(y_np[0] ** 2) / np.mean((y_np[0] - y_f_np * w_f_np) ** 2))
+    snr_f_pt = 10.0 * np.log10(np.mean(y_np[0] ** 2) / np.mean((y_np[0] - y_f_pt[0].numpy() * w_f_pt[0].numpy()) ** 2))
+    assert abs(snr_f_np - snr_f_pt) <= 0.30, f"Faded equivalence mismatch: NumPy={snr_f_np:.3f}, PyTorch={snr_f_pt:.3f}"
+
+
+def test_hf_sc22_streaming_modulate_chunks_and_carrier_drop_reacquisition():
+    rng = np.random.default_rng(20261218)
+    # Beacon superframe is 181 chips; at 48 chips/GOP, 4 GOPs (192 chips) guarantees full superframe lock.
+    gops1 = [rng.standard_normal(hf_video.H3_LATENTS).astype(np.float32) for _ in range(4)]
+    gops2 = [rng.standard_normal(hf_video.H3_LATENTS).astype(np.float32) for _ in range(4)]
+
+    chunks1 = list(hf_video.modulate_hf_video_chunks(iter(gops1), "HF-SC22", callsign="VA7HF1", total_gops=None))
+    chunks2 = list(hf_video.modulate_hf_video_chunks(iter(gops2), "HF-SC22", callsign="VA7HF2", total_gops=4))
+    assert len(chunks1) == 4
+    assert len(chunks2) == 4
+    assert all(chunk.dtype == np.float32 and float(np.max(np.abs(chunk))) > 0.05 for chunk in chunks1 + chunks2)
+
+    rx = hf_video.HFVideoReceiver("HF-SC22")
+    decoded_tx1 = []
+    for c in chunks1:
+        decoded_tx1.extend(rx.feed(c))
+    decoded_tx1.extend(rx.flush())
+    assert len(decoded_tx1) == 4
+    assert decoded_tx1[0].fresh_acquisition is True
+    assert all(not r.fresh_acquisition for r in decoded_tx1[1:])
+    assert any(r.callsign == "VA7HF1" for r in decoded_tx1)
+
+    # Inject 3.0 seconds of low-level AWGN carrier-drop noise between transmissions
+    noise = rng.normal(0.0, 0.02, size=3 * hf_video.HF_FS).astype(np.float32)
+    noise_results = []
+    for start in range(0, len(noise), 800):
+        noise_results.extend(rx.feed(noise[start : start + 800]))
+    assert len(noise_results) == 0, f"Unexpected false GOPs during carrier-drop noise: {len(noise_results)}"
+
+    # Second transmission should cleanly reacquire with fresh_acquisition=True and new callsign
+    decoded_tx2 = []
+    for c in chunks2:
+        decoded_tx2.extend(rx.feed(c))
+    decoded_tx2.extend(rx.flush())
+    assert len(decoded_tx2) == 4
+    assert decoded_tx2[0].fresh_acquisition is True
+    assert all(not r.fresh_acquisition for r in decoded_tx2[1:])
+    assert any(r.callsign == "VA7HF2" for r in decoded_tx2)
+
+
+def test_hf_sc22_station_emulated_loopback_end_to_end():
+    from aetv.config import AETV_MODES
+    from aetv.settings import StationSettings
+    from aetv.station import Station, TxEngine
+
+    class StubHFSC22Codec:
+        def __init__(self):
+            self.mode = AETV_MODES["HF-SC22"]
+            self.device = "cpu"
+            self.tx_resets = 0
+            self.rx_resets = 0
+            self._rng = np.random.default_rng(77)
+
+        def reset_tx_state(self):
+            self.tx_resets += 1
+
+        def reset_rx_state(self):
+            self.rx_resets += 1
+
+        def encode_gop(self, frames):
+            assert frames.shape == (4, 108, 192, 3)
+            return self._rng.standard_normal(hf_video.H3_LATENTS).astype(np.float32)
+
+        def decode_gop(self, latents, weights=None):
+            assert latents.shape == (hf_video.H3_LATENTS,)
+            return np.zeros((4, 216, 384, 3), dtype=np.uint8)
+
+    settings = StationSettings(
+        callsign="VA7HF",
+        mode="HF-SC22",
+        gops=4,
+        tx_channel_profile="clean",
+        debug_capture=False,
+    )
+    station = Station(settings)
+    codec = StubHFSC22Codec()
+    station.codec = codec
+    delivered = []
+    engine = TxEngine(station, on_loopback=lambda video, state: delivered.append((video.shape, state)))
+
+    latents = [codec.encode_gop(np.zeros((4, 108, 192, 3), dtype=np.uint8)) for _ in range(4)]
+    chunks = hf_video.modulate_hf_video_chunks(latents, "HF-SC22", callsign="VA7HF", total_gops=4)
+    ok = engine._emulated_send_stream(chunks, hf_video.HF_FS, 4, codec, "clean")
+    assert ok is True
+    assert codec.rx_resets >= 1
+    assert len(delivered) == 4
+    assert all(shape == (4, 216, 384, 3) for shape, _ in delivered)
+    assert any(state.callsign == "VA7HF" for _, state in delivered)
+
+
+def test_hf_sc22_aetv_codec_local_onnx_bundle():
+    from pathlib import Path
+    from aetv.codec import AETVCodec
+
+    manifest = Path("/pool0/aetv_h3_runs/hf-sc22-onnx/hf-sc22.runtime.json")
+    if not manifest.is_file():
+        pytest.skip("Local HF-SC22 ONNX bundle not present")
+
+    codec = AETVCodec(checkpoint=manifest, device="cpu", mode="HF-SC22", allow_download=False)
+    assert codec.mode.name == "HF-SC22"
+    assert codec.hf_h3_v2 is True
+    frames = np.zeros((4, 108, 192, 3), dtype=np.uint8)
+    z = codec.encode_gop(frames)
+    assert z.shape == (2816,) and np.isfinite(z).all()
+    rec = codec.decode_gop(z, np.ones_like(z))
+    assert rec.shape == (4, 216, 384, 3) and rec.dtype == np.uint8

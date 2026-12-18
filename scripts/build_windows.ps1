@@ -38,7 +38,7 @@ $RuntimeModelDir = Join-Path $BuildRoot "models"
 & $Python (Join-Path $RepoRoot "scripts\fetch_release_runtime.py") `
     --output $RuntimeModelDir
 if ($LASTEXITCODE -ne 0) { throw "Release runtime model download failed" }
-$RuntimeModels = Get-ChildItem -LiteralPath $RuntimeModelDir -File -Exclude 'quadrf-h3-250k.*'
+$RuntimeModels = Get-ChildItem -LiteralPath $RuntimeModelDir -File -Exclude 'quadrf-h3-250k.*', 'hf-sc22.*'
 $SoapyDir = Join-Path $BuildRoot "soapy"
 & (Join-Path $RepoRoot 'scripts\build_soapy_windows.ps1') -Output $SoapyDir
 
