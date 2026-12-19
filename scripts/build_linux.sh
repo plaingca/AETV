@@ -131,9 +131,8 @@ done
     AETV_OFFLINE=1 ./AETV-Benchmark \
     --mode V8 --device cpu --warmup 0 --repeats 1 --json build-smoke.json
   AETV_CPU_THREADS=8 AETV_OFFLINE=1 ./AETV-Benchmark \
-    --mode AC16 --device cpu --warmup 1 --repeats 1 --json ac16-build-smoke.json
-  AETV_CPU_THREADS=8 AETV_OFFLINE=1 ./AETV-Benchmark \
-    --mode AC16 --device cpu --av-smoke --av-output ac16-av-smoke.mp4 --json ac16-av-smoke.json
+    --mode AC16 --device cpu --warmup 1 --repeats 1 --json ac16-build-smoke.json \
+    --av-smoke-json ac16-av-smoke.json --av-output ac16-av-smoke.mp4
   XDG_CACHE_HOME="$build_root/smoke-cache" \
     XDG_CONFIG_HOME="$build_root/smoke-config" \
     QT_QPA_PLATFORM=offscreen AETV_OFFLINE=1 ./AETV --smoke-test \
@@ -187,6 +186,8 @@ chmod 755 "$appimage"
 APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" quadrf-receive --help
 
 archive="$dist_root/AETV-linux-x64-$runtime.tar.gz"
-tar -czf "$archive" -C "$dist_root" AETV
+compressor=gzip
+if command -v pigz >/dev/null; then compressor=pigz; fi
+tar -I "$compressor" -cf "$archive" -C "$dist_root" AETV
 echo "Portable AETV Linux build: $archive"
 echo "AETV Linux AppImage: $appimage"

@@ -58,6 +58,7 @@ train = [
 ]
 dev = [
     "pytest>=8.0",
+    "pytest-xdist>=3.6",
 ]
 
 [project.scripts]

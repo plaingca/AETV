@@ -18,29 +18,37 @@ if (-not $BuildRoot.StartsWith($RepoRoot) -or -not $DistRoot.StartsWith($RepoRoo
 }
 
 New-Item -ItemType Directory -Force -Path $BuildRoot | Out-Null
-$HamlibDir = Join-Path $BuildRoot "hamlib"
-& (Join-Path $RepoRoot "scripts\fetch_hamlib_windows.ps1") -Output $HamlibDir
-
-uv venv (Join-Path $BuildRoot "runtime-venv") --python 3.12 --clear
-$Python = Join-Path $BuildRoot "runtime-venv\Scripts\python.exe"
-uv pip install --python $Python "$RepoRoot[gui]" pyinstaller zstandard
-$SdrDir = Join-Path $BuildRoot "sdr"
-if (Test-Path -LiteralPath $SdrDir) { Remove-Item -LiteralPath $SdrDir -Recurse -Force }
-& $Python (Join-Path $RepoRoot "scripts\fetch_sdr_windows.py") --output $SdrDir
-if ($LASTEXITCODE -ne 0) { throw "SDR runtime download failed" }
-if ($PackageRuntime -eq "gpu") {
-    uv pip uninstall --python $Python onnxruntime
-    # Match the application's ORT 1.23 release family instead of silently
-    # replacing its <1.24 runtime constraint with the latest DirectML wheel.
-    uv pip install --python $Python 'onnxruntime-directml==1.23.0'
-}
-$RuntimeModelDir = Join-Path $BuildRoot "models"
-& $Python (Join-Path $RepoRoot "scripts\fetch_release_runtime.py") `
-    --output $RuntimeModelDir
-if ($LASTEXITCODE -ne 0) { throw "Release runtime model download failed" }
-$RuntimeModels = Get-ChildItem -LiteralPath $RuntimeModelDir -File -Exclude 'quadrf-h3-250k.*', 'hf-sc22.*'
+# Soapy builds from pinned sources and does not need the Python environment.
 $SoapyDir = Join-Path $BuildRoot "soapy"
-& (Join-Path $RepoRoot 'scripts\build_soapy_windows.ps1') -Output $SoapyDir
+$SoapyJob = Start-Job -FilePath (Join-Path $RepoRoot 'scripts\build_soapy_windows.ps1') -ArgumentList $SoapyDir
+try {
+    $HamlibDir = Join-Path $BuildRoot "hamlib"
+    & (Join-Path $RepoRoot "scripts\fetch_hamlib_windows.ps1") -Output $HamlibDir
+
+    uv venv (Join-Path $BuildRoot "runtime-venv") --python 3.12 --clear
+    $Python = Join-Path $BuildRoot "runtime-venv\Scripts\python.exe"
+    uv pip install --python $Python "$RepoRoot[gui]" pyinstaller zstandard
+    $SdrDir = Join-Path $BuildRoot "sdr"
+    if (Test-Path -LiteralPath $SdrDir) { Remove-Item -LiteralPath $SdrDir -Recurse -Force }
+    & $Python (Join-Path $RepoRoot "scripts\fetch_sdr_windows.py") --output $SdrDir
+    if ($LASTEXITCODE -ne 0) { throw "SDR runtime download failed" }
+    if ($PackageRuntime -eq "gpu") {
+        uv pip uninstall --python $Python onnxruntime
+        # Match the application's ORT 1.23 release family instead of silently
+        # replacing its <1.24 runtime constraint with the latest DirectML wheel.
+        uv pip install --python $Python 'onnxruntime-directml==1.23.0'
+    }
+    $RuntimeModelDir = Join-Path $BuildRoot "models"
+    & $Python (Join-Path $RepoRoot "scripts\fetch_release_runtime.py") `
+        --output $RuntimeModelDir
+    if ($LASTEXITCODE -ne 0) { throw "Release runtime model download failed" }
+    $RuntimeModels = Get-ChildItem -LiteralPath $RuntimeModelDir -File -Exclude 'quadrf-h3-250k.*', 'hf-sc22.*'
+
+    Receive-Job -Job $SoapyJob -Wait -ErrorAction Stop
+    if ($SoapyJob.State -ne 'Completed') { throw 'SoapySDR build failed' }
+} finally {
+    Remove-Job -Job $SoapyJob -Force
+}
 
 if (Test-Path -LiteralPath $DistRoot) {
     Remove-Item -LiteralPath $DistRoot -Recurse -Force
@@ -206,11 +214,10 @@ try {
         # hosts with one also run the CPU-reference color qualification.
         $Ac16Device = if ($PackageRuntime -eq 'gpu') { 'auto' } else { 'cpu' }
         & ".\AETV-Benchmark.exe" --mode AC16 --device $Ac16Device --warmup 0 --repeats 1 `
-            --json (Join-Path $AppDir 'ac16-build-smoke.json')
-        if ($LASTEXITCODE -ne 0) { throw 'Packaged AC16 inference check failed' }
-        & ".\AETV-Benchmark.exe" --mode AC16 --device $Ac16Device --av-smoke `
-            --av-output (Join-Path $AppDir 'ac16-av-smoke.mp4') --json (Join-Path $AppDir 'ac16-av-smoke.json')
-        if ($LASTEXITCODE -ne 0) { throw 'Packaged AC16 audio/video RF check failed' }
+            --json (Join-Path $AppDir 'ac16-build-smoke.json') `
+            --av-smoke-json (Join-Path $AppDir 'ac16-av-smoke.json') `
+            --av-output (Join-Path $AppDir 'ac16-av-smoke.mp4')
+        if ($LASTEXITCODE -ne 0) { throw 'Packaged AC16 inference or audio/video RF check failed' }
         $GuiSmoke = Start-Process -FilePath ".\AETV.exe" `
             -ArgumentList @("--smoke-test", "--video-smoke-output", $VideoSmoke) `
             -PassThru -WindowStyle Hidden
