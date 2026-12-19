@@ -7,7 +7,9 @@ $Prefix = Join-Path $Output "install"
 New-Item -ItemType Directory -Force -Path $Work, $Prefix | Out-Null
 
 function Invoke-Native([string]$Program, [string[]]$Arguments) {
-    & $Program @Arguments
+    # Receive-Job treats native stderr as PowerShell errors, including CMake
+    # warnings. Forward diagnostics as text and check the actual exit code.
+    & $Program @Arguments 2>&1 | ForEach-Object { $_.ToString() }
     if ($LASTEXITCODE -ne 0) { throw "$Program failed with exit code $LASTEXITCODE" }
 }
 
