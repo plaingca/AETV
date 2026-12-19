@@ -57,7 +57,13 @@ def main() -> None:
         type=Path,
         help="exercise the packaged Save video FFmpeg path and exit",
     )
-    parser.add_argument("--av-smoke", action="store_true", help="validate AC16 frames through the 20 kHz A/V waveform and simulated signed RF IQ")
+    av = parser.add_mutually_exclusive_group()
+    av.add_argument(
+        "--av-smoke-json",
+        type=Path,
+        help="after benchmarking, run AC16 A/V validation with the same codec and save a separate report",
+    )
+    av.add_argument("--av-smoke", action="store_true", help="validate AC16 frames through the 20 kHz A/V waveform and simulated signed RF IQ")
     parser.add_argument("--av-output", type=Path, help="save the recovered A/V validation MP4")
     parser.add_argument("--av-source", type=Path, help="optional RGB .npy frames for A/V validation")
     args = parser.parse_args()
@@ -96,12 +102,7 @@ def main() -> None:
         os.environ["AETV_CPU_THREADS"] = str(args.threads)
     codec = AETVCodec(args.checkpoint, device=args.device, mode=args.mode)
     if args.av_smoke:
-        from aetv.ac16_av_smoke import av_smoke
-        result = av_smoke(codec, output=args.av_output, source=args.av_source)
-        text = json.dumps(result, indent=2) + "\n"
-        print(text, end="")
-        if args.json:
-            args.json.write_text(text, encoding="utf-8")
+        _run_av_smoke(codec, args, args.json)
         return
     rng = np.random.default_rng(20260824)
     frames = rng.integers(
@@ -144,6 +145,20 @@ def main() -> None:
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    if args.av_smoke_json:
+        _run_av_smoke(codec, args, args.av_smoke_json)
+
+
+def _run_av_smoke(codec, args, report: Path | None) -> None:
+    from aetv.ac16_av_smoke import av_smoke
+
+    result = av_smoke(codec, output=args.av_output, source=args.av_source)
+    text = json.dumps(result, indent=2) + "\n"
+    if args.av_smoke:
+        print(text, end="")
+    if report:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(text, encoding="utf-8")
 
 
 if __name__ == "__main__":
