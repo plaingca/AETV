@@ -12,7 +12,7 @@
 </p>
 
 AETV sends moving color video over amateur-radio audio paths and direct SDR
-links. It uses a learned video codec and an OFDM waveform designed to fade
+links. It uses a learned video codec and OFDM/SC-FDE waveforms designed to fade
 gracefully as noise and multipath increase—more like analog television than
 an all-or-nothing video call. **Q250 A/V** adds learned stereo audio to the
 direct-SDR picture link.
@@ -26,6 +26,7 @@ simulation from one window.
 | Mode | Best for | Picture | Radio path |
 |---|---|---:|---:|
 | **Standard channel** | Typical HF/VHF SSB paths and CPU-only stations | 192×108 at 6 fps | Fits a standard transmit channel |
+| **HF-SC22** | 100 W HF SSB transceiver and dipole paths | 384×216 at 3.33 fps | 2.25 kHz SSB audio path (400–2600 Hz SC-FDE) |
 | **Wide 4 kHz** | Radios with a 4 kHz audio path | 192×108 at 6 fps | 4 kHz audio channel |
 | **Wide 8 kHz** | Higher-detail links through FlexRadio or other wide audio paths | 256×144 at 12 fps | 8 kHz occupied bandwidth, 24 kHz audio |
 | **AC16** | Wider video or audio/video SDR links | 256×144 at 10 fps | 16 kHz video or 20 kHz A/V |
@@ -83,6 +84,26 @@ In a 36-second Pluto-to-RTL-SDR antenna test on an RTX 4090, the live pipeline
 presented all 576 frames and all 36 seconds of stereo with zero capture
 discontinuities, queue drops, or gaps between audio blocks.
 [Q250 A/V setup](docs/quadrf-receive.md#q250-av) · [Validation notes](https://github.com/plaingca/AETV/pull/45)
+
+### HF-SC22 and KiwiSDR monitoring
+
+**HF-SC22** pairs the H3-V2 Sharp video encoder and TFlow-RX HR decoder
+(192×108 transmit, 384×216 receive at 3.33 fps) with a 2.25 kHz SC-FDE waveform
+built for 100 W HF SSB stations and dipole paths. It includes a Golay-verified
+polarity-marked preamble, Zadoff-Chu pilot tracking, QSB fade coasting, and
+mid-broadcast blind synchronization (with linear frequency-drift compensation,
+multipath delay centering, and CW birdie rejection).
+
+When monitoring over public **KiwiSDR** receivers:
+- AETV captures Upper Sideband (**USB**) audio using uncompressed 16-bit PCM
+  (`compression=0`) with automatic IMA-ADPCM fallback, fractional clock
+  resampling, HTTPS/WSS and port-80 support, and proxy/redirect handling.
+- Open **Pick on map…** (or **Receive → Pick Kiwi on map…**) to browse public
+  receivers on an interactive map with TX QTH range rings, Direct vs. Proxy
+  pins, a **Direct only** filter, and a single-shot **Test connection** button.
+- Setting the Kiwi **TX dial** stays synchronized both ways with the **HF
+  operating frequency** control at the top of the window. Auto-selection is
+  disabled by default so manually chosen receivers are not overridden.
 
 ## See it over the channel
 
@@ -283,8 +304,9 @@ SHA-256 values needed to pin a newly promoted release model.
 The modem contract, model experiments, OTA notes, training commands, and
 hardware integrations are kept in [docs](docs/) so the main page can stay
 focused on operating the software. Start with the
-[ham operator guide](docs/ham-guide.md), [model index](models/README.md), and
-[propagation planner](docs/propagation-planner.md).
+[ham operator guide](docs/ham-guide.md), [model index](models/README.md),
+[propagation planner](docs/propagation-planner.md), and
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Licence
 
