@@ -1021,3 +1021,74 @@ def test_manual_kiwi_start_is_never_blocked_by_auto_select():
     panel.auto_kiwi.setChecked(True)
     assert ReceivePanel.start(panel) is True
     assert started == [True]
+
+
+def test_tile_manager_uses_esri_dark_gray_and_osm_fallback(tmp_path, monkeypatch):
+    from PySide6.QtCore import QByteArray, QBuffer, QIODevice
+    from PySide6.QtGui import QColor, QImage
+    from aetv.gui import kiwi_map
+
+    # Confirm Carto (now API-key gated) is gone and cache dir bumped.
+    for base_tpl, overlay_tpl in kiwi_map._TILE_LAYERS:
+        assert "cartocdn" not in base_tpl
+        assert overlay_tpl is None or "cartocdn" not in overlay_tpl
+    assert "arcgisonline.com" in kiwi_map._TILE_LAYERS[0][0]
+    assert "openstreetmap.org" in kiwi_map._TILE_LAYERS[1][0]
+
+    def png_bytes(color: QColor) -> bytes:
+        img = QImage(8, 8, QImage.Format.Format_ARGB32)
+        img.fill(color)
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG")
+        return bytes(ba)
+
+    base_png = png_bytes(QColor(40, 42, 46, 255))
+    overlay_png = png_bytes(QColor(255, 255, 255, 128))
+    osm_png = png_bytes(QColor(180, 210, 230, 255))
+
+    monkeypatch.setattr(kiwi_map, "config_dir", lambda: tmp_path)
+    app = _get_qapp() if "_get_qapp" in globals() else None
+    if app is None:
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+
+    mgr = kiwi_map._TileManager(enabled=False)
+    assert mgr._cache_dir == tmp_path / "map_tiles_v2"
+    mgr.enabled = True
+
+    # 1. Primary path composites Esri Base + Reference overlay and caches PNG.
+    seen = []
+
+    def fake_dl_esri(url: str):
+        seen.append(url)
+        if "World_Dark_Gray_Base" in url:
+            return base_png
+        if "World_Dark_Gray_Reference" in url:
+            return overlay_png
+        return None
+
+    monkeypatch.setattr(mgr, "_download_bytes", fake_dl_esri)
+    disk = mgr._cache_dir / "4_2_5.png"
+    mgr._fetch_worker((4, 2, 5), disk)
+    assert disk.is_file()
+    assert any("World_Dark_Gray_Base/MapServer/tile/4/5/2" in u for u in seen)
+    assert any("World_Dark_Gray_Reference/MapServer/tile/4/5/2" in u for u in seen)
+    pix = mgr.get_tile(4, 2, 5)
+    assert pix is not None and not pix.isNull()
+
+    # 2. Fallback path uses OpenStreetMap when Esri base fails.
+    seen_fb = []
+
+    def fake_dl_osm(url: str):
+        seen_fb.append(url)
+        return osm_png if "openstreetmap.org" in url else None
+
+    monkeypatch.setattr(mgr, "_download_bytes", fake_dl_osm)
+    disk_fb = mgr._cache_dir / "4_2_6.png"
+    mgr._fetch_worker((4, 2, 6), disk_fb)
+    assert disk_fb.is_file()
+    assert any("tile.openstreetmap.org/4/2/6.png" in u for u in seen_fb)
+    pix_fb = mgr.get_tile(4, 2, 6)
+    assert pix_fb is not None and not pix_fb.isNull()

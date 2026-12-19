@@ -14,6 +14,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QThread, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QImage,
     QMouseEvent,
     QPainter,
     QPainterPath,
@@ -50,11 +51,16 @@ from aetv.settings import config_dir
 
 _MAX_MERCATOR_LAT = 85.05112878
 _EARTH_RADIUS_KM = 6371.0
-_TILE_URLS = (
-    "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-    "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+_TILE_LAYERS: tuple[tuple[str, str | None], ...] = (
+    # Primary: Esri World Dark Gray Base + Reference labels (no API key required; ArcGIS uses z/y/x).
+    (
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
+    ),
+    # Fallback: OpenStreetMap standard tiles.
+    ("https://tile.openstreetmap.org/{z}/{x}/{y}.png", None),
 )
-_USER_AGENT = "AETV/0.1 (amateur-radio KiwiSDR picker)"
+_USER_AGENT = "AETV/0.1 (amateur-radio KiwiSDR picker; https://github.com/plaingca/AETV)"
 
 # Coarse continent outlines (lat, lon) rendered immediately behind or without tiles.
 _WORLD_POLYGONS: tuple[tuple[tuple[float, float], ...], ...] = (
@@ -229,8 +235,9 @@ class _TileManager(QWidget):
         super().__init__(parent)
         self.hide()
         self.enabled = bool(enabled)
-        self._cache_dir = Path(config_dir()) / "map_tiles"
+        self._cache_dir = Path(config_dir()) / "map_tiles_v2"
         self._pixmaps: OrderedDict[tuple[int, int, int], QPixmap] = OrderedDict()
+        self._ready_images: dict[tuple[int, int, int], QImage] = {}
         self._pending: set[tuple[int, int, int]] = set()
         self._failed: dict[tuple[int, int, int], float] = {}
         self._lock = threading.Lock()
@@ -249,6 +256,12 @@ class _TileManager(QWidget):
             if pix is not None:
                 self._pixmaps.move_to_end(key)
                 return pix
+            ready_img = self._ready_images.pop(key, None)
+            if ready_img is not None:
+                pix = QPixmap.fromImage(ready_img)
+                if not pix.isNull():
+                    self._store_pixmap_locked(key, pix)
+                    return pix
             failed_at = self._failed.get(key)
             if failed_at is not None and (time.monotonic() - failed_at) < 45.0:
                 return None
@@ -270,33 +283,52 @@ class _TileManager(QWidget):
         while len(self._pixmaps) > 256:
             self._pixmaps.popitem(last=False)
 
+    @staticmethod
+    def _download_bytes(url: str) -> bytes | None:
+        req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                if resp.status == 200:
+                    return resp.read()
+        except Exception:
+            return None
+        return None
+
     def _fetch_worker(self, key: tuple[int, int, int], disk_path: Path) -> None:
         z, x, y = key
-        raw = None
-        for template in _TILE_URLS:
-            url = template.format(z=z, x=x, y=y)
-            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-            try:
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    if resp.status == 200:
-                        raw = resp.read()
-                        break
-            except Exception:
+        image: QImage | None = None
+        for base_tpl, overlay_tpl in _TILE_LAYERS:
+            raw_base = self._download_bytes(base_tpl.format(z=z, x=x, y=y))
+            if not raw_base:
                 continue
-        if raw:
+            base_img = QImage.fromData(raw_base)
+            if base_img.isNull():
+                continue
+            if overlay_tpl is not None:
+                comp = base_img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+                raw_overlay = self._download_bytes(overlay_tpl.format(z=z, x=x, y=y))
+                if raw_overlay:
+                    overlay_img = QImage.fromData(raw_overlay)
+                    if not overlay_img.isNull():
+                        painter = QPainter(comp)
+                        painter.drawImage(0, 0, overlay_img)
+                        painter.end()
+                image = comp
+            else:
+                image = base_img
+            break
+        if image is not None and not image.isNull():
             try:
                 disk_path.parent.mkdir(parents=True, exist_ok=True)
-                disk_path.write_bytes(raw)
+                image.save(str(disk_path), "PNG")
             except Exception:
                 pass
-            pix = QPixmap()
-            if pix.loadFromData(raw):
-                with self._lock:
-                    self._pending.discard(key)
-                    self._failed.pop(key, None)
-                    self._store_pixmap_locked(key, pix)
-                self.tileReady.emit()
-                return
+            with self._lock:
+                self._pending.discard(key)
+                self._failed.pop(key, None)
+                self._ready_images[key] = image
+            self.tileReady.emit()
+            return
         with self._lock:
             self._pending.discard(key)
             self._failed[key] = time.monotonic()

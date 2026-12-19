@@ -2,6 +2,13 @@
 
 All notable changes to AETV are documented in this file.
 
+## [v0.1.33] - 2026-12-18
+
+### KiwiSDR Map Picker
+- Replaced CartoDB Dark Matter tiles (which now require an API key and render watermarked images) with no-API-key **Esri World Dark Gray Base + Reference** label tiles, keeping OpenStreetMap as a fallback.
+- Bumped the disk tile cache directory to `map_tiles_v2` so previously cached CartoDB watermarked PNGs are bypassed automatically.
+- Composited base + reference overlays off the GUI thread using `QImage` and converted to `QPixmap` on the GUI thread.
+
 ## [v0.1.32] - 2026-12-18
 
 PR: [#52](https://github.com/plaingca/AETV/pull/52)
